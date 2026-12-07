@@ -1,0 +1,27 @@
+[package]
+name = "bitgit"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.89"
+description = "Git workspaces for many concurrent coding agents: one bare Store per repo, copy-on-write task clones"
+publish = false
+license = "MIT"
+repository = "https://github.com/gq-guo/bitgit"
+
+[[bin]]
+name = "bitgit"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4.6.10", features = ["derive"] }
+libc = "0.2.191"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+# Regular (not dev) dependency: atomic temp-file + rename writes in production
+# code, and the always-compiled `gitx::testutil` helpers.
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+toml = "1.2.3"

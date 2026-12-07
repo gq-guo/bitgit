@@ -1,0 +1,616 @@
+//! `bitgit doctor`: checks the git
+//! version, the filesystem of `BITGIT_HOME`, registered projects, the
+//! `remote.origin.uploadpack` of every template and task clone, template
+//! config, leftovers and `gh`, and reports each as ok / warn / fail.
+//!
+//! Read-only except for the copy-on-write probe cache, which it always
+//! re-measures (a reused device id makes the cache wrong). `--fix`
+//! rewrites broken uploadpack paths and adds missing template config.
+
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use super::{common, gc};
+use crate::config::{Config, projects};
+use crate::error::{Error, HintExt, Result};
+use crate::fsprobe;
+use crate::gitx::Git;
+use crate::manifest::{self, RepoState, TaskManifest};
+use crate::paths::Paths;
+use crate::update::{self, State, Version};
+
+#[derive(Debug, clap::Args)]
+pub struct Args {
+    /// Repair what can be repaired: uploadpack paths, template config
+    #[arg(long)]
+    pub fix: bool,
+    /// Print the result as JSON on stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Oldest git with everything bitgit uses: `repack --geometric` (2.32),
+/// `worktree list --porcelain -z` (2.36), `rev-parse --end-of-options` (2.30).
+const MIN_GIT: (u32, u32) = (2, 36);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Status {
+    Ok,
+    Warn,
+    Fail,
+}
+
+#[derive(Debug, Serialize)]
+struct Finding {
+    check: &'static str,
+    status: Status,
+    message: String,
+    path: Option<PathBuf>,
+    hint: Option<String>,
+    /// `--fix` can repair it.
+    fixable: bool,
+    /// `--fix` repaired it.
+    fixed: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct Report {
+    checks: Vec<Finding>,
+}
+
+fn finding(check: &'static str, status: Status, message: impl Into<String>) -> Finding {
+    Finding {
+        check,
+        status,
+        message: message.into(),
+        path: None,
+        hint: None,
+        fixable: false,
+        fixed: false,
+    }
+}
+
+impl Finding {
+    fn at(mut self, path: &Path) -> Self {
+        self.path = Some(path.to_owned());
+        self
+    }
+
+    fn hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    /// Marks it fixable and, with `--fix`, runs `repair`.
+    fn fix(mut self, enabled: bool, repair: impl FnOnce() -> Result<()>) -> Self {
+        self.fixable = true;
+        if enabled {
+            match repair() {
+                Ok(()) => self.fixed = true,
+                Err(e) => self
+                    .message
+                    .push_str(&format!(" (fix failed: {})", e.reason)),
+            }
+        }
+        self
+    }
+}
+
+pub fn run(args: Args) -> Result<()> {
+    let paths = Paths::from_env().hint("set BITGIT_HOME to an absolute path")?;
+    let mut out = vec![
+        finding("bitgit", Status::Ok, format!("bitgit {}", crate::VERSION))
+            .at(Path::new(crate::SOURCE_DIR)),
+    ];
+    check_git(&mut out);
+    if let Err(e) = Config::load(&paths) {
+        out.push(finding("config", Status::Fail, e.to_string()).at(&paths.config_file()));
+    }
+    let projects = match projects::list(&paths) {
+        Ok(p) => p,
+        Err(e) => {
+            out.push(finding("projects", Status::Fail, e.to_string()).at(&paths.projects_file()));
+            Vec::new()
+        }
+    };
+    check_fs(&paths, &mut out);
+    check_volumes(&paths, &projects, &mut out);
+    let templates = templates(&paths);
+    check_upload_pack(&templates, &task_clones(&projects), args.fix, &mut out)?;
+    check_template_config(&templates, args.fix, &mut out);
+    check_residue(&paths, &projects, &mut out);
+    check_gh(&mut out);
+    check_update(&paths, &mut out);
+
+    let report = Report { checks: out };
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_human(&report);
+    }
+    let failing: Vec<&Finding> = report
+        .checks
+        .iter()
+        .filter(|f| f.status == Status::Fail && !f.fixed)
+        .collect();
+    if failing.is_empty() {
+        return Ok(());
+    }
+    let hint = if !args.fix && failing.iter().any(|f| f.fixable) {
+        "bitgit doctor --fix"
+    } else {
+        "fix the failing checks listed above, then bitgit doctor"
+    };
+    Err(Error::new(
+        format!("doctor found {} failing check(s)", failing.len()),
+        hint,
+    ))
+}
+
+fn check_git(out: &mut Vec<Finding>) {
+    let need = format!("install git {}.{} or later", MIN_GIT.0, MIN_GIT.1);
+    out.push(match Git::without_dir().arg("--version").read() {
+        Err(e) => finding("git", Status::Fail, format!("git is not usable: {e}")).hint(need),
+        Ok(v) => match git_version(&v) {
+            Some(ver) if ver >= MIN_GIT => finding("git", Status::Ok, v),
+            Some(_) => finding(
+                "git",
+                Status::Fail,
+                format!(
+                    "{v} is too old: bitgit needs {}.{}+ (repack --geometric, worktree list -z)",
+                    MIN_GIT.0, MIN_GIT.1
+                ),
+            )
+            .hint(need),
+            None => finding("git", Status::Warn, format!("cannot parse {v:?}")),
+        },
+    });
+}
+
+/// `(major, minor)` of `git version 2.39.5 (Apple Git-154)`.
+fn git_version(s: &str) -> Option<(u32, u32)> {
+    let mut nums = s.strip_prefix("git version ")?.split(['.', ' ']);
+    Some((nums.next()?.parse().ok()?, nums.next()?.parse().ok()?))
+}
+
+fn check_fs(paths: &Paths, out: &mut Vec<Finding>) {
+    let home = paths.home();
+    if !home.is_dir() {
+        out.push(
+            finding(
+                "filesystem",
+                Status::Warn,
+                "BITGIT_HOME does not exist yet (bitgit run creates it); not probed",
+            )
+            .at(home),
+        );
+        return;
+    }
+    // `run` probes in templates/; same device as the home in practice.
+    let dir = match paths.templates_dir() {
+        d if d.is_dir() => d,
+        _ => home.to_owned(),
+    };
+    let cached = fsprobe::device_of(&dir).ok().and_then(|dev| {
+        fsprobe::read_state(&fsprobe::state_file(paths))
+            .devices
+            .get(&dev.to_string())
+            .map(|p| p.cow)
+    });
+    out.push(match fsprobe::cow_supported(paths, &dir, true) {
+        Ok(cow) => {
+            let note = match cached {
+                Some(c) if c != cow => format!(" (cached result was {c}; cache corrected)"),
+                _ => String::new(),
+            };
+            if cow {
+                finding("filesystem", Status::Ok, format!("copy-on-write supported{note}"))
+            } else {
+                finding(
+                    "filesystem",
+                    Status::Warn,
+                    format!("copy-on-write not supported{note}: task clones use clone --local, one worktree copy per task"),
+                )
+                .hint("for large repos, set sparse = [\"<dir>\", ...] in .bitgit.toml to check out fewer files")
+            }
+        }
+        Err(e) => finding(
+            "filesystem",
+            Status::Fail,
+            format!("copy-on-write probe failed: {}", e.reason),
+        ),
+    }
+    .at(&dir));
+    out.push(
+        match hard_link_works(home) {
+            Ok(()) => finding("filesystem", Status::Ok, "hard links work"),
+            Err(e) => finding(
+                "filesystem",
+                Status::Fail,
+                format!("hard links do not work ({e}): clone --local would copy every object"),
+            ),
+        }
+        .at(home),
+    );
+}
+
+fn hard_link_works(dir: &Path) -> std::io::Result<()> {
+    let tmp = tempfile::Builder::new()
+        .prefix(".bitgit-tmp-")
+        .tempdir_in(dir)?;
+    let a = tmp.path().join("a");
+    std::fs::write(&a, b"bitgit hard link probe\n")?;
+    std::fs::hard_link(&a, tmp.path().join("b"))
+}
+
+fn check_volumes(paths: &Paths, projects: &[PathBuf], out: &mut Vec<Finding>) {
+    let mut same = 0;
+    for root in projects {
+        if !root.is_dir() {
+            out.push(
+                finding(
+                    "volume",
+                    Status::Warn,
+                    "registered project no longer exists",
+                )
+                .at(root)
+                .hint("bitgit gc"),
+            );
+            continue;
+        }
+        match fsprobe::check_same_volume(paths.home(), root) {
+            Ok(()) => same += 1,
+            Err(e) => out.push(
+                finding("volume", Status::Fail, e.reason)
+                    .at(root)
+                    .hint(e.hint),
+            ),
+        }
+    }
+    if same == projects.len() {
+        out.push(finding(
+            "volume",
+            Status::Ok,
+            format!("{same} registered project(s) on the volume of BITGIT_HOME"),
+        ));
+    }
+}
+
+/// Template directories (complete ones: no staging or trash).
+fn templates(paths: &Paths) -> Vec<PathBuf> {
+    gc::entries(&paths.templates_dir())
+        .into_iter()
+        .filter(|e| e.is_dir && !e.name.starts_with('.') && !e.name.ends_with(".tmp"))
+        .filter(|e| e.path.join(".git").is_dir())
+        .map(|e| e.path)
+        .collect()
+}
+
+/// Every existing task clone of the registered projects, per manifests.
+fn task_clones(projects: &[PathBuf]) -> Vec<PathBuf> {
+    manifests(projects)
+        .into_iter()
+        .flat_map(|m| m.repos)
+        .map(|r| r.path)
+        .filter(|p| p.join(".git").is_dir())
+        .collect()
+}
+
+fn manifests(projects: &[PathBuf]) -> Vec<TaskManifest> {
+    projects
+        .iter()
+        .flat_map(|root| gc::entries(&root.join(manifest::AGENTS_DIR)))
+        .filter(|e| e.is_dir)
+        .filter_map(|e| TaskManifest::load(&e.path.join(manifest::FILE_NAME)).ok())
+        .collect()
+}
+
+fn check_upload_pack(
+    templates: &[PathBuf],
+    clones: &[PathBuf],
+    fix: bool,
+    out: &mut Vec<Finding>,
+) -> Result<()> {
+    let current = common::upload_pack_command()?;
+    let set = |dir: &Path| -> Result<()> {
+        Git::new(dir)
+            .args(["config", "remote.origin.uploadpack", &current])
+            .run()?;
+        Ok(())
+    };
+    let mut good = 0;
+    for dir in templates.iter().chain(clones) {
+        let value = Git::new(dir)
+            .args(["config", "--get", "remote.origin.uploadpack"])
+            .read()
+            .unwrap_or_default();
+        let problem = if value.is_empty() {
+            finding(
+                "uploadpack",
+                Status::Warn,
+                "remote.origin.uploadpack is not set: git fetch here bypasses bitgit",
+            )
+            .fix(fix, || set(dir))
+        } else {
+            match upload_pack_binary(&value) {
+                // Works today, but `brew upgrade` removes this directory.
+                Some(bin) if is_executable(&bin) && update::in_cellar(&bin) && value != current => {
+                    finding(
+                        "uploadpack",
+                        Status::Warn,
+                        format!(
+                            "remote.origin.uploadpack points into a Homebrew Cellar ({}), which brew upgrade removes",
+                            bin.display()
+                        ),
+                    )
+                    .fix(fix, || set(dir))
+                }
+                Some(bin) if is_executable(&bin) => {
+                    good += 1;
+                    continue;
+                }
+                Some(bin) => finding(
+                    "uploadpack",
+                    Status::Fail,
+                    format!(
+                        "remote.origin.uploadpack points to {}, which is not an executable",
+                        bin.display()
+                    ),
+                )
+                .fix(fix, || set(dir)),
+                None => finding(
+                    "uploadpack",
+                    Status::Warn,
+                    format!("remote.origin.uploadpack is not a bitgit command: {value}"),
+                ),
+            }
+        };
+        out.push(problem.at(dir).hint("bitgit doctor --fix"));
+    }
+    if good == templates.len() + clones.len() {
+        out.push(finding(
+            "uploadpack",
+            Status::Ok,
+            format!("{good} template(s) and task clone(s) point to an existing bitgit"),
+        ));
+    }
+    Ok(())
+}
+
+/// The binary in a `'<path>' upload-pack` value written by
+/// [`common::upload_pack_command`].
+fn upload_pack_binary(value: &str) -> Option<PathBuf> {
+    shell_unquote(value.strip_suffix(" upload-pack")?).map(PathBuf::from)
+}
+
+/// Inverse of [`common::shell_quote`] (`'...'` runs joined by `\'`); also
+/// accepts a bare absolute path without shell metacharacters.
+fn shell_unquote(s: &str) -> Option<String> {
+    if !s.starts_with('\'') {
+        let bare = s.starts_with('/')
+            && !s.contains(|c: char| c.is_whitespace() || "'\"\\$`;&|<>()*?[]#~".contains(c));
+        return bare.then(|| s.to_owned());
+    }
+    let mut out = String::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix('\'') {
+            let end = r.find('\'')?;
+            out.push_str(&r[..end]);
+            rest = &r[end + 1..];
+        } else {
+            rest = rest.strip_prefix("\\'")?;
+            out.push('\'');
+        }
+    }
+    Some(out)
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// Older templates lack the stat settings that keep the first
+/// `git status` of a copy from re-hashing every file.
+fn check_template_config(templates: &[PathBuf], fix: bool, out: &mut Vec<Finding>) {
+    const WANT: [(&str, &str); 2] = [("core.checkStat", "minimal"), ("core.trustctime", "false")];
+    let mut good = 0;
+    for dir in templates {
+        let get = |key| Git::new(dir).args(["config", "--get", key]).read().ok();
+        if WANT.iter().all(|(k, v)| get(*k).as_deref() == Some(*v)) {
+            good += 1;
+            continue;
+        }
+        out.push(
+            finding(
+                "template-config",
+                Status::Warn,
+                "template lacks core.checkStat=minimal / core.trustctime=false: the first git status in each task clone re-hashes every file",
+            )
+            .fix(fix, || {
+                for (k, v) in WANT {
+                    Git::new(dir).args(["config", k, v]).run()?;
+                }
+                Ok(())
+            })
+            .at(dir)
+            .hint("bitgit doctor --fix"),
+        );
+    }
+    if good == templates.len() {
+        out.push(finding(
+            "template-config",
+            Status::Ok,
+            format!("{good} template(s) configured"),
+        ));
+    }
+}
+
+fn check_residue(paths: &Paths, projects: &[PathBuf], out: &mut Vec<Finding>) {
+    let before = out.len();
+    for r in gc::residue(paths, projects) {
+        let what = match &r.guard {
+            gc::Guard::Trash(lock) if gc::trash_in_use(lock) => continue, // done's deleter at work
+            gc::Guard::Lock(_) => {
+                "leftover staging or temp file (or one a running command is building)"
+            }
+            _ => "leftover from an interrupted bitgit command",
+        };
+        out.push(
+            finding("residue", Status::Warn, what)
+                .at(&r.path)
+                .hint("bitgit gc"),
+        );
+    }
+    for m in manifests(projects) {
+        for r in m.repos.iter().filter(|r| r.state == RepoState::Ready) {
+            if !r.path.join(".git").is_dir() {
+                out.push(
+                    finding(
+                        "residue",
+                        Status::Warn,
+                        format!(
+                            "task {} repo {} is ready in its manifest but the clone is missing",
+                            m.task, r.name
+                        ),
+                    )
+                    .at(&r.path)
+                    .hint(format!(
+                        "bitgit run {0} (rebuilds it) or bitgit done {0}",
+                        m.task
+                    )),
+                );
+            }
+        }
+    }
+    if out.len() == before {
+        out.push(finding("residue", Status::Ok, "no leftovers"));
+    }
+}
+
+fn check_gh(out: &mut Vec<Finding>) {
+    let found = std::env::var_os("PATH")
+        .map(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.join("gh"))
+                .find(|p| is_executable(p))
+        })
+        .unwrap_or_default();
+    out.push(match found {
+        Some(p) => finding("gh", Status::Ok, "gh found").at(&p),
+        None => finding(
+            "gh",
+            Status::Warn,
+            "gh is not on PATH: only bitgit done --pr needs it",
+        )
+        .hint("install the GitHub CLI (gh)"),
+    });
+}
+
+/// One line on the update check: off, not checked yet, up to
+/// date or a newer version available. Reads `update.json` only.
+fn check_update(paths: &Paths, out: &mut Vec<Finding>) {
+    let settings = match update::Settings::load(paths) {
+        Ok(s) => s,
+        Err(e) => {
+            out.push(finding(
+                "update",
+                Status::Warn,
+                format!("update check is off: {e}"),
+            ));
+            return;
+        }
+    };
+    if let Some(why) = settings.off {
+        out.push(finding(
+            "update",
+            Status::Ok,
+            format!("update check is off ({why})"),
+        ));
+        return;
+    }
+    let st = State::load(paths);
+    let current = Version::current();
+    let ago = |t: Option<i64>| {
+        let h = (update::now() - t.unwrap_or(0)).max(0) / 3600;
+        if h < 1 {
+            "less than an hour ago".to_owned()
+        } else {
+            format!("{h}h ago")
+        }
+    };
+    let f = match (st.latest_at, st.latest()) {
+        (None, _) => {
+            finding("update", Status::Ok, "not checked yet").hint("bitgit upgrade --check")
+        }
+        (Some(_), Some(latest)) if latest > current => finding(
+            "update",
+            Status::Warn,
+            format!("{latest} is available (you have {current})"),
+        )
+        .hint("bitgit upgrade"),
+        (Some(t), _) => finding(
+            "update",
+            Status::Ok,
+            format!("{current} is the latest release (checked {})", ago(Some(t))),
+        ),
+    };
+    out.push(f);
+}
+
+fn print_human(r: &Report) {
+    for f in &r.checks {
+        let status = match f.status {
+            Status::Ok => "ok  ",
+            Status::Warn => "warn",
+            Status::Fail => "FAIL",
+        };
+        let at = f
+            .path
+            .as_ref()
+            .map(|p| format!(" [{}]", p.display()))
+            .unwrap_or_default();
+        let fixed = if f.fixed { " (fixed)" } else { "" };
+        println!("{status}  {}: {}{at}{fixed}", f.check, f.message);
+        if let (Some(h), false) = (&f.hint, f.fixed || f.status == Status::Ok) {
+            println!("      hint: {h}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unquote_inverts_shell_quote() {
+        for s in ["/a b/bitgit", "/x/it's", "/$(x) `y` \\ \"z\"", "/plain"] {
+            assert_eq!(shell_unquote(&common::shell_quote(s)).as_deref(), Some(s));
+        }
+        assert_eq!(
+            shell_unquote("/usr/bin/bitgit").as_deref(),
+            Some("/usr/bin/bitgit")
+        );
+        assert_eq!(shell_unquote("echo x; git"), None);
+        assert_eq!(shell_unquote("'unterminated"), None);
+        assert_eq!(
+            upload_pack_binary("'/a b/bitgit' upload-pack"),
+            Some(PathBuf::from("/a b/bitgit"))
+        );
+        assert_eq!(upload_pack_binary("git upload-pack"), None);
+    }
+
+    #[test]
+    fn git_versions() {
+        assert_eq!(git_version("git version 2.56.0"), Some((2, 56)));
+        assert_eq!(
+            git_version("git version 2.39.5 (Apple Git-154)"),
+            Some((2, 39))
+        );
+        assert_eq!(git_version("git version 3.0"), Some((3, 0)));
+        assert_eq!(git_version("nope"), None);
+    }
+}

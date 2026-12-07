@@ -1,0 +1,543 @@
+//! `bitgit run`: assemble a task workspace. Idempotent: repos
+//! already `ready` in the task manifest are reused, the rest are (re)built.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use serde::Serialize;
+
+use super::common;
+use crate::config::{Config, GitRef, RepoSpec, check_ref_name, projects};
+use crate::diag;
+use crate::error::{Error, HintExt, Result};
+use crate::fsprobe;
+use crate::gitx::Git;
+use crate::manifest::{self, RepoEntry, RepoState, Task, TaskId, TaskManifest};
+use crate::metrics::{self, Kind, RunPath};
+use crate::paths::Paths;
+use crate::repoid::RepoId;
+use crate::store::{self, DEFAULT_LOCK_TIMEOUT, Origin, RefreshOpts, Store};
+use crate::taskclone::{self, CloneMode};
+use crate::template::{self, Template};
+
+#[derive(Debug, clap::Args)]
+pub struct Args {
+    #[command(flatten)]
+    pub task: common::TaskArg,
+    /// Only these repos (repeatable). Without it a new task gets every repo
+    /// of .bitgit.toml and an existing task resumes the repos it has
+    #[arg(long = "repo", value_name = "NAME")]
+    pub repos: Vec<String>,
+    /// Branch for every repo; where origin already has it, the clone
+    /// continues it [default: <branch_prefix>/<task>]
+    #[arg(short = 'b', long, value_name = "NAME")]
+    pub branch: Option<String>,
+    /// Base every repo on this branch instead of its .bitgit.toml ref;
+    /// a repo's `refs` table can map the name to its own branch
+    #[arg(long = "ref", value_name = "NAME")]
+    pub git_ref: Option<String>,
+    /// Ignore the freshness TTL and fetch now; fail if the fetch fails. Only for repos this run sets up: resuming a ready repo fetches nothing (use bitgit sync)
+    #[arg(long)]
+    pub fresh: bool,
+    /// Print the result as JSON on stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// The `--json` output.
+#[derive(Debug, Serialize)]
+struct Output {
+    task: String,
+    cwd: PathBuf,
+    resumed: bool,
+    repos: Vec<RepoOutput>,
+}
+
+#[derive(Debug, Serialize)]
+struct RepoOutput {
+    name: String,
+    path: PathBuf,
+    branch: String,
+    /// The branch checked out now (`null` if detached).
+    current_branch: Option<String>,
+    base_sha: String,
+    /// Sha of `origin/<branch>` the clone started from when it continues a
+    /// branch origin already had.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    continues: Option<String>,
+}
+
+/// Everything a per-repo worker needs, shared read-only across threads.
+struct Ctx<'a> {
+    paths: &'a Paths,
+    config: &'a Config,
+    task: &'a Task,
+    seeds: &'a BTreeMap<RepoId, PathBuf>,
+    upload_pack: &'a str,
+    fresh: bool,
+    cow: bool,
+}
+
+pub fn run(args: Args) -> Result<()> {
+    // 1. Project, manifest, task id, names, same volume: all before touching disk.
+    let (paths, config) = common::home()?;
+    let (root, project) = common::project(None)?;
+    let id =
+        TaskId::parse(args.task.get()).hint("task ids are letters, digits, '-', '_' and '.'")?;
+    if let Some(b) = &args.branch {
+        check_branch(b)?;
+    }
+    if let Some(r) = &args.git_ref {
+        check_ref_name(r).map_err(|why| {
+            Error::new(
+                format!("--ref {r:?}: {why}"),
+                "pass a branch name, e.g. --ref testing",
+            )
+        })?;
+    }
+    fsprobe::check_same_volume(paths.home(), &root)?;
+
+    paths.ensure_dirs()?;
+    let task = Task::new(&paths, &root, id);
+    let _lock = task.lock(template::LOCK_TIMEOUT).hint(format!(
+        "another bitgit run/done of task {} is active",
+        task.id()
+    ))?;
+    projects::register(&paths, &root)?;
+
+    // 2. An existing task keeps its branch and --ref, and without --repo
+    //    resumes only the repos it already has.
+    let existing = task.load()?.filter(|m| !m.repos.is_empty());
+    let resumed = existing.is_some();
+    let specs = match (&existing, args.repos.is_empty()) {
+        (Some(m), true) => m
+            .repos
+            .iter()
+            .filter_map(|e| project.repo(&e.name).cloned())
+            .collect(),
+        _ => select(&project.repos, &args.repos)?,
+    };
+    let mut m = existing.unwrap_or_else(|| TaskManifest::new(task.id().clone(), &root));
+    let branch = match (&args.branch, m.repos.first()) {
+        (Some(b), Some(e)) if *b != e.branch => {
+            return Err(Error::new(
+                format!("task {} already uses branch {}", task.id(), e.branch),
+                format!("bitgit run {} without -b", task.id()),
+            ));
+        }
+        (Some(b), _) => b.clone(),
+        (None, Some(e)) => e.branch.clone(),
+        (None, None) => project.branch_for(task.id()),
+    };
+    if resumed && args.git_ref.is_some() && args.git_ref != m.git_ref {
+        return Err(Error::new(
+            format!(
+                "task {} is based on {}",
+                task.id(),
+                m.git_ref
+                    .as_deref()
+                    .map_or("the .bitgit.toml refs".to_owned(), |r| {
+                        format!("--ref {r}")
+                    })
+            ),
+            format!("bitgit run {} without --ref", task.id()),
+        ));
+    }
+    if !resumed {
+        m.git_ref = args.git_ref.clone();
+    }
+    let mut wanted = BTreeMap::new();
+    for spec in &specs {
+        let r = match &m.git_ref {
+            Some(name) => Some(spec.ref_for(name).map_err(|why| {
+                Error::new(
+                    format!("repo {}: {why}", spec.name),
+                    "fix its refs table in .bitgit.toml",
+                )
+            })?),
+            None => spec.git_ref.clone(),
+        };
+        wanted.insert(spec.name.clone(), r);
+        reconcile(&mut m, spec, &config, &task, &branch)?;
+    }
+
+    let ctx = Ctx {
+        paths: &paths,
+        config: &config,
+        task: &task,
+        seeds: &common::seeds(&root, &config),
+        upload_pack: &common::upload_pack_command()?,
+        fresh: args.fresh,
+        cow: fsprobe::cow_supported(&paths, &paths.templates_dir(), false)?,
+    };
+
+    // 3. Every Store fresh and every base resolved, in parallel, before
+    //    anything of the task is written: an unknown ref creates nothing.
+    let todo: Vec<&RepoSpec> = specs
+        .iter()
+        .filter(|s| {
+            m.repo(&s.name)
+                .is_some_and(|e| e.state == RepoState::Pending)
+        })
+        .collect();
+    let bases = in_parallel(&todo, |spec| {
+        let e = m.repo(&spec.name).expect("reconciled above");
+        resolve_base(
+            &ctx,
+            spec,
+            e,
+            wanted[&spec.name].as_ref(),
+            m.git_ref.as_deref(),
+        )
+    });
+    let mut failures = Vec::new();
+    for (spec, res) in todo.iter().zip(bases) {
+        match res {
+            Ok((base, continues)) => {
+                let e = m.repo_mut(&spec.name).expect("reconciled above");
+                e.base_sha = Some(base);
+                e.continues = continues;
+                e.base_ref = wanted[&spec.name].as_ref().map(|r| r.to_string());
+            }
+            Err(e) => failures.push((spec.name.clone(), e)),
+        }
+    }
+    if !failures.is_empty() {
+        return Err(partial_failure(task.id(), &specs, failures));
+    }
+    task.save(&m)?;
+    if resumed {
+        diag::info(format!("resuming task {}", task.id()));
+    }
+
+    // 4. Every clone in parallel.
+    let results = in_parallel(&specs, |spec| {
+        let entry = m.repo(&spec.name).cloned().expect("reconciled above");
+        assemble(&ctx, spec, entry)
+    });
+    let mut repos = Vec::new();
+    let mut failures = Vec::new();
+    for (spec, res) in specs.iter().zip(results) {
+        match res {
+            Ok(e) => {
+                if let (Some(sha), true) = (&e.continues, todo.iter().any(|t| t.name == e.name)) {
+                    diag::info(format!(
+                        "{}: continuing origin/{} ({})",
+                        e.name,
+                        e.branch,
+                        &sha[..sha.len().min(12)]
+                    ));
+                }
+                repos.push(RepoOutput {
+                    current_branch: common::current_branch(&e.path),
+                    name: e.name,
+                    path: e.path,
+                    branch: e.branch,
+                    base_sha: e.base_sha.unwrap_or_default(),
+                    continues: e.continues,
+                })
+            }
+            Err(e) => failures.push((spec.name.clone(), e)),
+        }
+    }
+    if !failures.is_empty() {
+        return Err(partial_failure(task.id(), &specs, failures));
+    }
+
+    // 5. Result.
+    let out = Output {
+        task: task.id().to_string(),
+        cwd: task.dir(),
+        resumed,
+        repos,
+    };
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!("{}", out.cwd.display());
+        for r in &out.repos {
+            // Where the clone's branch started: the pushed branch it continues, else base.
+            let sha = r.continues.as_deref().unwrap_or(&r.base_sha);
+            println!(
+                "  {}  {}  {}  {}",
+                r.name,
+                common::branch_label(&r.path, &r.branch),
+                &sha[..sha.len().min(12)],
+                r.path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `f` on every item, each on its own thread; results in input order.
+fn in_parallel<T: Sync, R: Send>(
+    items: &[T],
+    f: impl Fn(&T) -> Result<R> + Sync,
+) -> Vec<Result<R>> {
+    std::thread::scope(|s| {
+        let handles: Vec<_> = items.iter().map(|i| s.spawn(|| f(i))).collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("repo worker panicked"))
+            .collect()
+    })
+}
+
+/// `-b`: a branch name git accepts (and no leading `-`).
+fn check_branch(b: &str) -> Result<()> {
+    let ok = check_ref_name(b).is_ok() && store::valid_ref(&format!("refs/heads/{b}"), false)?;
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::new(
+            format!("-b {b:?} is not a valid branch name"),
+            "pick a name git accepts, e.g. -b feat/PROJ-70-fix",
+        ))
+    }
+}
+
+/// The repos named by `--repo`, or all of them.
+fn select(all: &[RepoSpec], names: &[String]) -> Result<Vec<RepoSpec>> {
+    if names.is_empty() {
+        return Ok(all.to_vec());
+    }
+    names
+        .iter()
+        .map(|n| {
+            all.iter().find(|r| &r.name == n).cloned().ok_or_else(|| {
+                let known: Vec<&str> = all.iter().map(|r| r.name.as_str()).collect();
+                Error::new(
+                    format!(
+                        "no repo named {n:?} in .bitgit.toml (repos: {})",
+                        known.join(", ")
+                    ),
+                    "bitgit run <task> without --repo",
+                )
+            })
+        })
+        .collect()
+}
+
+/// Brings the manifest entry of `spec` in line with the disk: a
+/// `ready` entry whose clone is gone becomes `pending`; a `pending` one
+/// takes the current `.bitgit.toml` values (so fixing the file and rerunning
+/// works); a clone that exists but was never marked ready is adopted.
+fn reconcile(
+    m: &mut TaskManifest,
+    spec: &RepoSpec,
+    config: &Config,
+    task: &Task,
+    branch: &str,
+) -> Result<()> {
+    let id = spec
+        .repo_id(config)
+        .hint("fix the repo url in .bitgit.toml")?;
+    if m.repo(&spec.name).is_none() {
+        m.repos.push(RepoEntry {
+            name: spec.name.clone(),
+            id: id.clone(),
+            url: spec.url.clone(),
+            path: task.dir().join(&spec.name),
+            base_sha: None,
+            branch: branch.to_owned(),
+            base_ref: None,
+            continues: None,
+            sparse: spec.sparse.clone(),
+            mode: None,
+            state: RepoState::Pending,
+        });
+    }
+    let e = m.repo_mut(&spec.name).expect("just inserted");
+    let is_clone = e.path.join(".git").is_dir();
+    match e.state {
+        RepoState::Ready if is_clone => {}
+        RepoState::Ready => e.state = RepoState::Pending,
+        RepoState::Pending if is_clone && e.base_sha.is_some() => e.state = RepoState::Ready,
+        RepoState::Pending => {
+            if e.path.symlink_metadata().is_ok() {
+                return Err(Error::new(
+                    format!("{} exists but is not a task clone", e.path.display()),
+                    format!("move it away, then rerun bitgit run {}", task.id()),
+                ));
+            }
+            e.id = id;
+            e.url = spec.url.clone();
+            e.branch = branch.to_owned();
+            e.sparse = spec.sparse.clone();
+            e.base_sha = None;
+            e.continues = None;
+            e.mode = None;
+        }
+    }
+    Ok(())
+}
+
+/// Resolves one repo before any task file is written: the Store exists
+/// and is fresh enough, the base commit, and (when origin already has the task's branch) the commit
+/// to continue from. `task_ref` is the task's `--ref` name.
+fn resolve_base(
+    ctx: &Ctx,
+    spec: &RepoSpec,
+    entry: &RepoEntry,
+    wanted: Option<&GitRef>,
+    task_ref: Option<&str>,
+) -> Result<(String, Option<String>)> {
+    let store = Store::new(ctx.paths, &entry.id);
+    let branches = ctx.config.fetch_patterns(&entry.id).unwrap_or(&[]);
+    let origin = Origin {
+        url: &entry.url,
+        branches,
+        seed: ctx.seeds.get(&entry.id).map(PathBuf::as_path),
+    };
+    let created = store.ensure(&origin, DEFAULT_LOCK_TIMEOUT)?;
+    if !created {
+        store.refresh(&RefreshOpts {
+            ttl: ctx.config.freshness_ttl,
+            force: ctx.fresh,
+            lock_timeout: DEFAULT_LOCK_TIMEOUT,
+        })?;
+    }
+    let default = default_branch(store.path())?;
+    let r = match wanted {
+        Some(r) => r.to_string(),
+        None => default.clone(),
+    };
+    let base = store.resolve(&r).map_err(|e| match (task_ref, wanted) {
+        (Some(name), Some(GitRef::Branch(b))) => Error::new(
+            format!(
+                "no branch {b} for --ref {name}{}",
+                similar_branches(store.path(), name)
+            ),
+            format!(
+                "add refs = {{ {name} = \"<branch>\" }} to [[repo]] {} in .bitgit.toml",
+                spec.name
+            ),
+        ),
+        _ => e,
+    })?;
+
+    let b = &entry.branch;
+    let task = ctx.task.id();
+    if super::done::protected_branches(default, wanted.cloned(), Some(spec)).contains(b) {
+        return Err(Error::new(
+            format!("-b {b} is this repo's default or base branch; done --push never pushes it"),
+            format!("pick another name: bitgit run {task} -b <new branch>"),
+        ));
+    }
+    // Origin has the branch (a pushed PR branch): go on from it, never
+    // start it over from the base and leave its commits behind.
+    let continues = match (store.resolve(b).ok(), task_ref) {
+        (None, _) => None,
+        (Some(_), Some(name)) => {
+            return Err(Error::new(
+                format!("{b} already exists on origin; --ref {name} would start it over from {r}"),
+                format!(
+                    "bitgit run {task} -b {b} without --ref adds to it; another -b name starts a new branch from --ref {name}"
+                ),
+            ));
+        }
+        (Some(sha), None) => Some(sha),
+    };
+    Ok((base, continues))
+}
+
+/// `" (it has a, b)"`: up to 5 Store branches whose name contains `name`,
+/// those starting with it first (`testing-old` before `feat/x-testing`).
+fn similar_branches(store: &Path, name: &str) -> String {
+    let all = Git::new(store)
+        .args(["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+        .read()
+        .unwrap_or_default();
+    let mut near: Vec<&str> = all.lines().filter(|b| b.contains(name)).collect();
+    near.sort_by_key(|b| !b.starts_with(name));
+    near.truncate(5);
+    match near.is_empty() {
+        true => String::new(),
+        false => format!(" (it has {})", near.join(", ")),
+    }
+}
+
+/// Builds the task clone of one repo whose base is resolved and marks it
+/// `ready`. Returns the entry as recorded.
+fn assemble(ctx: &Ctx, spec: &RepoSpec, entry: RepoEntry) -> Result<RepoEntry> {
+    if entry.state == RepoState::Ready {
+        return Ok(entry);
+    }
+    let started = Instant::now();
+    let base = entry.base_sha.clone().expect("resolved before assembling");
+
+    // Template + copy-on-write, or the clone --local fallback.
+    let variant = spec.template_variant();
+    let tpl = Template::new(ctx.paths, &entry.id, variant.as_deref());
+    let cfg = common::clone_config(spec, ctx.upload_pack);
+    if ctx.cow {
+        tpl.ensure(&cfg, ctx.config.template_max_age)?;
+    }
+    let start = entry.continues.as_deref().unwrap_or(&base);
+    let track = entry.continues.is_some();
+    let mode = taskclone::create(
+        &tpl,
+        &cfg,
+        &entry.path,
+        &entry.branch,
+        start,
+        !ctx.cow,
+        track,
+    )?;
+
+    // Ready.
+    let path = match mode {
+        CloneMode::Cow => RunPath::Cow,
+        CloneMode::Hardlink => RunPath::Fallback,
+    };
+    let m = ctx.task.update_repo(&entry.name, |e| {
+        e.mode = Some(match mode {
+            CloneMode::Cow => manifest::CloneMode::Cow,
+            CloneMode::Hardlink => manifest::CloneMode::Hardlink,
+        });
+        e.state = RepoState::Ready;
+    })?;
+    let ms = metrics::millis(started.elapsed());
+    metrics::record(ctx.paths, &entry.id, Kind::Run { ms, path });
+    Ok(m.repo(&entry.name).cloned().expect("updated above"))
+}
+
+/// The Store's default branch (its `HEAD`, set from the remote's).
+pub(crate) fn default_branch(store: &Path) -> Result<String> {
+    let head = Git::new(store).args(["symbolic-ref", "HEAD"]).read()?;
+    head.strip_prefix("refs/heads/")
+        .map(str::to_owned)
+        .ok_or_else(|| Error::new(format!("Store HEAD is {head}"), "bitgit sync"))
+}
+
+fn partial_failure(task: &TaskId, specs: &[RepoSpec], failures: Vec<(String, Error)>) -> Error {
+    let detail: Vec<String> = failures
+        .iter()
+        .map(|(name, e)| {
+            let mut s = format!("{name}: {}\n  hint: {}", e.reason, e.hint);
+            if let Some(d) = &e.detail {
+                s.push_str(&format!("\n  {}", d.trim_end().replace('\n', "\n  ")));
+            }
+            s
+        })
+        .collect();
+    let first = &failures[0];
+    // One failure: its own hint is the next command.
+    let hint = match failures.as_slice() {
+        [(_, e)] => e.hint.clone(),
+        _ => format!("fix the cause, then rerun bitgit run {task}"),
+    };
+    Error::new(
+        format!(
+            "{} of {} repos failed ({}: {})",
+            failures.len(),
+            specs.len(),
+            first.0,
+            first.1.reason
+        ),
+        hint,
+    )
+    .with_detail(detail.join("\n"))
+}
