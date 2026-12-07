@@ -76,7 +76,7 @@ ln -sfn "$PWD/skills/bitgit" ~/.claude/skills/bitgit                          # 
 
 ```console
 $ bitgit doctor
-ok    bitgit: bitgit 0.0.1 (1f83d19 2026-12-07) [/Users/x/src/bitgit]
+ok    bitgit: bitgit 0.0.1 (abc1234 2026-01-01) [/Users/x/src/bitgit]
 ok    git: git version 2.56.0
 ok    filesystem: copy-on-write supported [/Users/x/.bitgit/templates]
 ok    filesystem: hard links work [/Users/x/.bitgit]
@@ -129,7 +129,7 @@ ok    update: 0.0.1 is the latest release (checked less than an hour ago)
      api  created  https://github.com/acme/api/pull/1
      web  skipped  (no commits ahead of base)
    deleted /Users/x/work/shop/.agents/PROJ-70
-   manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-70-20261207T102238.json
+   manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-70-20260101T102238.json
    ```
 
    只想推送不开 PR 用 `--push`；已经自己推送过就直接 `bitgit done PROJ-70`。

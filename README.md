@@ -76,7 +76,7 @@ Run this once after installing:
 
 ```console
 $ bitgit doctor
-ok    bitgit: bitgit 0.0.1 (1f83d19 2026-12-07) [/Users/x/src/bitgit]
+ok    bitgit: bitgit 0.0.1 (abc1234 2026-01-01) [/Users/x/src/bitgit]
 ok    git: git version 2.56.0
 ok    filesystem: copy-on-write supported [/Users/x/.bitgit/templates]
 ok    filesystem: hard links work [/Users/x/.bitgit]
@@ -129,7 +129,7 @@ Say the project directory `~/work/shop` already holds two clones, `api` and `web
      api  created  https://github.com/acme/api/pull/1
      web  skipped  (no commits ahead of base)
    deleted /Users/x/work/shop/.agents/PROJ-70
-   manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-70-20261207T102238.json
+   manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-70-20260101T102238.json
    ```
 
    Use `--push` to push without opening pull requests; if you already pushed yourself, just run `bitgit done PROJ-70`.

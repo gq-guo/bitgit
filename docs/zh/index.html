@@ -137,7 +137,7 @@ cargo install --locked --path .</code></pre></div>
 </ul>
 <p>装好后跑一次 <code>bitgit doctor</code>，它会逐项检查：</p>
 <div class="code"><pre class="console"><code>$ bitgit doctor
-ok    bitgit: bitgit 0.0.1 (1f83d19 2026-12-07) [/Users/x/src/bitgit]
+ok    bitgit: bitgit 0.0.1 (abc1234 2026-01-01) [/Users/x/src/bitgit]
 ok    git: git version 2.56.0
 ok    filesystem: copy-on-write supported [/Users/x/.bitgit/templates]
 ok    filesystem: hard links work [/Users/x/.bitgit]
@@ -147,7 +147,7 @@ ok    template-config: 3 template(s) configured
 ok    residue: no leftovers
 ok    gh: gh found [/usr/local/bin/gh]
 ok    update: 0.0.1 is the latest release (checked less than an hour ago)</code></pre></div>
-<p><code>bitgit --version</code> 显示版本和构建它的提交，如 <code>bitgit 0.0.1 (1f83d19 2026-12-07)</code>；构建时有未提交改动会带 <code>-dirty</code>。</p>
+<p><code>bitgit --version</code> 显示版本和构建它的提交，如 <code>bitgit 0.0.1 (abc1234 2026-01-01)</code>；构建时有未提交改动会带 <code>-dirty</code>。</p>
 
 <h2 id="quick-start">快速开始 <a class="anchor" href="#quick-start" aria-label="本节链接">#</a></h2>
 
@@ -183,7 +183,7 @@ pull requests:
   api  created  https://github.com/acme/api/pull/1
   web  skipped  (no commits ahead of base)
 deleted /Users/x/work/shop/.agents/PROJ-70
-manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-70-20261207T102238.json</code></pre></div>
+manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-70-20260101T102238.json</code></pre></div>
 <p>只推送不开 PR 用 <code>--push</code>；已经自己推过了，直接 <code>bitgit done PROJ-70</code> 检查并删除。</p>
 </li>
 </ol>
@@ -254,7 +254,7 @@ $ bitgit done PROJ-72-r2 --pr
 pull requests:
   api  existing  https://github.com/acme/api/pull/7
 deleted /Users/x/work/shop/.agents/PROJ-72-r2
-manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-72-r2-20261207T102240.json</code></pre></div>
+manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-72-r2-20260101T102240.json</code></pre></div>
 <p><code>done --pr</code> 按分支查找开着的 PR，不管它的 base 是什么，报告 <code>existing</code>，不会再开第二个。这个分支有多个开着的 PR 时每个占一行，新提交都会出现在它们里面。</p>
 <p>没有 <code>continuing</code> 这一行，说明本地缓存还没见过这个分支（比如几秒前刚从别的机器推上去）。用 <code>bitgit done &lt;task&gt;</code> 删掉这个空任务，再带 <code>--fresh</code> 重跑同一条 <code>run</code>。</p>
 
@@ -269,7 +269,7 @@ discarding:
   uncommitted files (1):
     ?? notes.txt
 deleted /Users/x/work/shop/.agents/PROJ-77
-manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-77-20261207T102241.json</code></pre></div>
+manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-77-20260101T102241.json</code></pre></div>
 
 <h3 id="parallel">多个任务并行 <a class="anchor" href="#parallel" aria-label="本节链接">#</a></h3>
 <p>任务之间是互相独立的 clone，可以同时开任意多个：每个任务目录配一个终端、一个编辑器窗口或一个 agent。<code>status</code> 列出它们，以及共用的 Store 和模板：</p>
@@ -281,8 +281,8 @@ manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-77-20261207T102
   PROJ-75  active  /Users/x/work/shop/.agents/PROJ-75
     api  ready  agent/PROJ-75  7a93866e09cb  https://github.com/acme/api.git
 stores:
-  github.com-acme-api  fetched 2026-12-07T10:22:36+00:00  https://github.com/acme/api.git
-  github.com-acme-web  fetched 2026-12-07T10:22:36+00:00  https://github.com/acme/web.git
+  github.com-acme-api  fetched 2026-01-01T10:22:36+00:00  https://github.com/acme/api.git
+  github.com-acme-web  fetched 2026-01-01T10:22:36+00:00  https://github.com/acme/web.git
 templates:
   github.com-acme-api  0m old
   github.com-acme-web  0m old</code></pre></div>
@@ -348,7 +348,7 @@ hint: git -C '/Users/x/work/shop/.agents/PROJ-75/api' branch -m main PROJ-75-mai
 $ git -C .agents/PROJ-75/api branch -m main PROJ-75-main
 $ bitgit done PROJ-75 --push
 deleted /Users/x/work/shop/.agents/PROJ-75
-manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-75-20261207T102244.json</code></pre></div>
+manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-75-20260101T102244.json</code></pre></div>
 <p>接上的分支在这期间被 reviewer 推了新提交。第一次 pull 来自本地缓存，可能落后最多 30 秒，<code>sync</code> 会刷新它：</p>
 <div class="code"><pre class="console"><code>$ bitgit done PROJ-79 --push
 bitgit: task PROJ-79: api would lose work; nothing deleted
@@ -364,7 +364,7 @@ web: store fetched, template refreshed
 $ git -C .agents/PROJ-79/api pull -q --rebase origin feat/PROJ-72-retry
 $ bitgit done PROJ-79 --push
 deleted /Users/x/work/shop/.agents/PROJ-79
-manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-79-20261207T102249.json</code></pre></div>
+manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-79-20260101T102249.json</code></pre></div>
 
 <h3 id="push-rules"><code>--push</code> 绝不推什么 <a class="anchor" href="#push-rules" aria-label="本节链接">#</a></h3>
 <p><code>--push</code>（以及 <code>--pr</code>）把每个有未推送提交的分支推到 <code>origin</code> 上的同名分支。以下永远不推：</p>
@@ -502,9 +502,9 @@ skipped /Users/x/.bitgit/templates/.trash-V3THOLe1q51O: being deleted in the bac
       hint: bitgit upgrade</code></pre></div>
 <p><code>bitgit upgrade --check</code> 只报告；<code>bitgit upgrade</code> 先打印命令再执行：</p>
 <div class="code"><pre class="console"><code>$ bitgit upgrade --check
-current  0.0.1 (1f83d19 2026-12-07)
+current  0.0.1 (abc1234 2026-01-01)
 latest   0.0.2
-install  source checkout /Users/x/src/bitgit (at 1f83d196d0a0, built from 1f83d19)
+install  source checkout /Users/x/src/bitgit (at abc12346d0a0, built from abc1234)
 upgrade  cargo install --locked --path /Users/x/src/bitgit</code></pre></div>
 <div class="table-wrap"><table>
   <thead><tr><th>安装方式</th><th><code>bitgit upgrade</code> 执行</th></tr></thead>
@@ -558,7 +558,7 @@ ln -sfn "$PWD/skills/bitgit" ~/.claude/skills/bitgit                          # 
 {
   "task": "PROJ-93",
   "deleted": true,
-  "archived": "/Users/x/.bitgit/archive/shop-c54024b3-PROJ-93-20261207T102307.json",
+  "archived": "/Users/x/.bitgit/archive/shop-c54024b3-PROJ-93-20260101T102307.json",
   "repos": [
     {
       "name": "api",
