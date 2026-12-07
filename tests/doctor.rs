@@ -106,13 +106,24 @@ fn healthy_setup_reports_ok_and_exits_zero() {
         assert_eq!(statuses(&v, check), ["ok"], "{v}");
     }
     let up = findings(&v, "uploadpack")[0]["message"].as_str().unwrap();
-    assert!(up.starts_with("2 "), "{up}"); // the template and the task clone
-    let fs: Vec<&str> = findings(&v, "filesystem")
+    let fs = findings(&v, "filesystem");
+    let cow = fs
         .iter()
-        .map(|f| f["message"].as_str().unwrap())
-        .collect();
-    assert!(fs.iter().any(|m| m.contains("copy-on-write")), "{fs:?}");
-    assert!(fs.contains(&"hard links work"), "{fs:?}");
+        .find(|f| f["message"].as_str().unwrap().contains("copy-on-write"))
+        .unwrap_or_else(|| panic!("no copy-on-write finding: {v}"));
+    if env.cow() {
+        assert!(up.starts_with("2 "), "{up}"); // the template and the task clone
+        assert_eq!(cow["status"], "ok", "{v}");
+    } else {
+        // No template: only the task clone; doctor warns about the fallback.
+        assert!(up.starts_with("1 "), "{up}");
+        assert_eq!(cow["status"], "warn", "{v}");
+        let tc = findings(&v, "template-config")[0]["message"]
+            .as_str()
+            .unwrap();
+        assert!(tc.starts_with("0 template"), "{tc}");
+    }
+    assert!(fs.iter().any(|f| f["message"] == "hard links work"), "{v}");
 
     let human = env.ok(&proj, &["doctor"]);
     assert!(human.contains("ok    git: git version"), "{human}");
@@ -190,7 +201,11 @@ fn moved_binary_is_detected_and_fixed() {
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
     let clone = proj.join(".agents/T-1/api");
-    let tpl = env.template(&remote);
+    // The template too, where there is one (copy-on-write volumes only).
+    let mut recorded = vec![clone.clone()];
+    if env.cow() {
+        recorded.insert(0, env.template(&remote));
+    }
     std::fs::remove_file(&old).unwrap();
 
     let out = env.out(&proj, &["doctor", "--json"]);
@@ -206,7 +221,7 @@ fn moved_binary_is_detected_and_fixed() {
         .filter(|f| f["status"] == "fail" && f["fixable"] == true)
         .map(|f| at(f))
         .collect();
-    assert_eq!(bad, [tpl.clone(), clone.clone()], "{v}");
+    assert_eq!(bad, recorded, "{v}");
 
     let (code, v, err) = env.json(&proj, &["doctor", "--fix", "--json"]);
     assert_eq!(code, 0, "{err}\n{v}");
@@ -217,7 +232,7 @@ fn moved_binary_is_detected_and_fixed() {
         "{v}"
     );
     let bin = Path::new(BIN).canonicalize().unwrap();
-    for d in [&tpl, &clone] {
+    for d in &recorded {
         let up = git(d, &["config", "remote.origin.uploadpack"]);
         assert!(up.contains(bin.to_str().unwrap()), "{up}");
     }
@@ -243,6 +258,10 @@ fn old_template_config_is_reported_and_fixed() {
     let env = Env::new(remote.root());
     let proj = project(&remote.root().join("proj"), &[("api", &remote.url())], None);
     env.run(&proj, "T-1");
+    if !env.cow() {
+        eprintln!("skipping: volume does not support copy-on-write (no template)");
+        return;
+    }
     let tpl = env.template(&remote);
     git(&tpl, &["config", "--unset", "core.checkStat"]);
     git(&tpl, &["config", "--unset", "core.trustctime"]);

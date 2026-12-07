@@ -51,7 +51,9 @@ jobs:
   build:
     needs: version
     strategy:
-      fail-fast: true
+      # Finish every target so one run shows all failures; publishing still
+      # needs all of them (assemble needs build).
+      fail-fast: false
       matrix:
         include:
           - target: aarch64-apple-darwin
@@ -90,6 +92,9 @@ jobs:
         if: matrix.test
         run: |
           set -euo pipefail
+          # Tests pass with and without copy-on-write; log which one this is.
+          tmp=${TMPDIR:-/tmp}
+          df -T "$tmp" 2> /dev/null || df "$tmp"
           cargo test --locked
       - name: Build
         run: |

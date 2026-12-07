@@ -91,6 +91,13 @@ impl Env {
     pub fn store(&self, remote: &TestRemote) -> PathBuf {
         self.paths().store(&id(remote))
     }
+
+    /// Whether `BITGIT_HOME`'s volume has copy-on-write, as bitgit decides it:
+    /// templates exist only then; otherwise tasks use `clone --local`.
+    pub fn cow(&self) -> bool {
+        std::fs::create_dir_all(&self.home).unwrap();
+        bitgit::fsprobe::cow_supported(&self.paths(), &self.home, false).unwrap()
+    }
 }
 
 pub fn id(remote: &TestRemote) -> RepoId {

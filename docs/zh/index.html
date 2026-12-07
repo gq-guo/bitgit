@@ -1,0 +1,607 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bitgit：每个任务一套独立的 git clone</title>
+<meta name="description" content="bitgit 给每个开发任务、每个 coding agent 在两秒左右建好一套独立的 git clone，每个 repo 在本机只共用一份对象库。">
+<link rel="icon" href="../icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="alternate" hreflang="en" href="../index.html">
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/site.js"></script>
+</head>
+<body>
+<a class="skip" href="#content">跳到正文</a>
+
+<header class="topbar">
+  <a class="brand" href="index.html"><img src="../icon.svg" alt="" width="28" height="28">bitgit <span class="ver">0.0.1</span></a>
+  <span class="spacer"></span>
+  <nav aria-label="站点">
+    <a href="../index.html" hreflang="en" lang="en">English</a>
+    <button type="button" id="theme" data-auto="主题：跟随系统" data-light="主题：亮色" data-dark="主题：暗色" data-mode="auto">主题：跟随系统</button>
+    <a href="https://github.com/gq-guo/bitgit">GitHub</a>
+  </nav>
+</header>
+
+<div class="layout">
+<aside class="toc" aria-label="本页目录">
+<details open>
+<summary>本页目录</summary>
+<ol>
+  <li><a href="#what">它是什么</a></li>
+  <li><a href="#install">安装</a></li>
+  <li><a href="#quick-start">快速开始</a></li>
+  <li><a href="#tasks">常见场景</a>
+    <ol>
+      <li><a href="#some-repos">只取部分 repo</a></li>
+      <li><a href="#branch-name">自定分支名</a></li>
+      <li><a href="#other-base">从别的 base 起</a></li>
+      <li><a href="#existing-pr">给已开的 PR 追加提交</a></li>
+      <li><a href="#give-up">放弃任务</a></li>
+      <li><a href="#parallel">多个任务并行</a></li>
+    </ol>
+  </li>
+  <li><a href="#done">done 的安全检查</a>
+    <ol>
+      <li><a href="#done-blocks">什么会被拦</a></li>
+      <li><a href="#done-fixes">每种提示怎么处理</a></li>
+      <li><a href="#push-rules">--push 绝不推什么</a></li>
+    </ol>
+  </li>
+  <li><a href="#config">配置</a>
+    <ol>
+      <li><a href="#config-fields">.bitgit.toml 字段</a></li>
+      <li><a href="#title-prefix">PR 标题前缀</a></li>
+      <li><a href="#setup">setup 和 sparse</a></li>
+      <li><a href="#global-config">全局设置</a></li>
+    </ol>
+  </li>
+  <li><a href="#maintenance">维护</a>
+    <ol>
+      <li><a href="#updates">更新</a></li>
+      <li><a href="#errors">常见报错</a></li>
+    </ol>
+  </li>
+  <li><a href="#agents">给 AI agent 用</a></li>
+  <li><a href="#how">工作原理</a></li>
+  <li><a href="#limits">已知限制</a></li>
+</ol>
+</details>
+</aside>
+
+<main id="content">
+
+<h1>bitgit</h1>
+<p class="lead">给每个开发任务一套独立的 git clone，两秒左右建好。适合同时跑多个 coding agent，或自己同时推进几个分支。</p>
+
+<h2 id="what">它是什么 <a class="anchor" href="#what" aria-label="本节链接">#</a></h2>
+
+<p>一个项目里同时进行几个任务时，每个任务都要有自己的工作副本。常见的两种做法都有代价：</p>
+<ul>
+  <li><strong><code>git worktree</code></strong>：多个任务共用一个仓库。stash、本地分支、config、hooks 会在任务之间串，一个分支同一时间只能在一个 worktree 里检出，第二个任务没法 <code>git checkout main</code>。</li>
+  <li><strong>每个任务完整 clone 一次</strong>：互相独立，但又慢又占空间，每个任务都把全部历史重新下载、重新存一份。</li>
+</ul>
+<p>bitgit 保留完整 clone 的独立性，去掉它的代价：</p>
+<ul>
+  <li>每个 repo 在本机<strong>只有一份对象库</strong>（Store），只有它从 GitHub 拉取数据。</li>
+  <li>任务 clone 是现成模板的<strong>写时复制副本</strong>（macOS 用 APFS clonefile，Linux 用 reflink），不管 repo 多大，建一个约 2 秒、约 2 MB。</li>
+  <li>任务 clone 里的 <code>git fetch</code> 走本地 Store，网络只拉增量；<code>git push</code> 直接推到 GitHub。</li>
+  <li><code>bitgit done</code> 确认没有会丢的工作后推送、开 PR、删除任务。</li>
+</ul>
+<p>每个 clone 都是普通的 git 仓库，<code>git</code>、<code>gh</code>、编辑器和 agent 照常使用。</p>
+
+<h2 id="install">安装 <a class="anchor" href="#install" aria-label="本节链接">#</a></h2>
+
+<p>只支持 macOS 和 Linux。预编译包覆盖这些平台：</p>
+<div class="table-wrap"><table>
+  <thead><tr><th>平台</th><th>目标</th></tr></thead>
+  <tbody>
+    <tr><td>macOS 11 或更新，Apple 芯片</td><td><code>aarch64-apple-darwin</code></td></tr>
+    <tr><td>macOS 10.12 或更新，Intel</td><td><code>x86_64-apple-darwin</code></td></tr>
+    <tr><td>Linux arm64，glibc 2.35 或更新（Ubuntu 22.04、Debian 12 等）</td><td><code>aarch64-unknown-linux-gnu</code></td></tr>
+    <tr><td>Linux x86_64，glibc 2.35 或更新</td><td><code>x86_64-unknown-linux-gnu</code></td></tr>
+  </tbody>
+</table></div>
+
+<h3 id="install-brew">Homebrew</h3>
+<p>从 <a href="https://github.com/gq-guo/homebrew-tap"><code>gq-guo/homebrew-tap</code></a> 安装预编译二进制，不需要 Rust。</p>
+<div class="code"><pre class="bash"><code>brew install gq-guo/tap/bitgit</code></pre></div>
+<p>Homebrew 提示 <code>Refusing to load formula ... from untrusted tap</code> 时，先运行 <code>brew trust gq-guo/tap</code>，再装一次。</p>
+
+<h3 id="install-prebuilt">预编译包</h3>
+<p>从 <a href="https://github.com/gq-guo/bitgit/releases">Releases</a> 下载，用 <code>SHA256SUMS</code> 校验：</p>
+<div class="code"><pre class="bash"><code>tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/gq-guo/bitgit/releases/latest); tag=${tag##*/}
+target=aarch64-apple-darwin                          # 换成上表里你的平台
+curl -fsSLO "https://github.com/gq-guo/bitgit/releases/download/$tag/bitgit-$tag-$target.tar.gz"
+curl -fsSLO "https://github.com/gq-guo/bitgit/releases/download/$tag/SHA256SUMS"
+shasum -a 256 -c --ignore-missing SHA256SUMS         # 或：sha256sum -c --ignore-missing SHA256SUMS
+tar -xzf "bitgit-$tag-$target.tar.gz"
+mkdir -p ~/.local/bin &amp;&amp; install -m 755 "bitgit-$tag-$target/bitgit" ~/.local/bin/   # PATH 里任一目录</code></pre></div>
+<p>包里还有 <code>LICENSE</code>、两份 README 和 <code>skills/</code> 里的 agent skill。macOS 上用浏览器下载的包会被隔离，第一次运行前执行 <code>xattr -d com.apple.quarantine bitgit</code>。</p>
+
+<h3 id="install-cargo">cargo</h3>
+<p>需要 Rust 1.89 或更新。<code>tag</code> 是上一段第一行取到的发布 tag：</p>
+<div class="code"><pre class="bash"><code>cargo install --locked --git https://github.com/gq-guo/bitgit --tag "$tag"</code></pre></div>
+
+<h3 id="install-source">从源码</h3>
+<div class="code"><pre class="bash"><code>git clone https://github.com/gq-guo/bitgit &amp;&amp; cd bitgit
+cargo install --locked --path .</code></pre></div>
+
+<h3 id="requirements">环境要求</h3>
+<ul>
+  <li>git 2.36 或更新。</li>
+  <li><code>BITGIT_HOME</code>（默认 <code>~/.bitgit</code>）和项目目录在<strong>同一个卷</strong>上。</li>
+  <li>文件系统支持写时复制：macOS 的 APFS，或 Linux 上支持 reflink 的文件系统（btrfs 实测可用）。不支持时（如 ext4）也能用，但每个任务会多一份工作区文件，<code>setup</code> 命令不会执行，<code>doctor</code> 报 <code>warn</code>。</li>
+  <li>只有 <code>done --pr</code> 需要已登录的 <code>gh</code>。</li>
+</ul>
+<p>装好后跑一次 <code>bitgit doctor</code>，它会逐项检查：</p>
+<div class="code"><pre class="console"><code>$ bitgit doctor
+ok    bitgit: bitgit 0.0.1 (1f83d19 2026-12-07) [/Users/x/src/bitgit]
+ok    git: git version 2.56.0
+ok    filesystem: copy-on-write supported [/Users/x/.bitgit/templates]
+ok    filesystem: hard links work [/Users/x/.bitgit]
+ok    volume: 1 registered project(s) on the volume of BITGIT_HOME
+ok    uploadpack: 5 template(s) and task clone(s) point to an existing bitgit
+ok    template-config: 3 template(s) configured
+ok    residue: no leftovers
+ok    gh: gh found [/usr/local/bin/gh]
+ok    update: 0.0.1 is the latest release (checked less than an hour ago)</code></pre></div>
+<p><code>bitgit --version</code> 显示版本和构建它的提交，如 <code>bitgit 0.0.1 (1f83d19 2026-12-07)</code>；构建时有未提交改动会带 <code>-dirty</code>。</p>
+
+<h2 id="quick-start">快速开始 <a class="anchor" href="#quick-start" aria-label="本节链接">#</a></h2>
+
+<p>假设项目目录 <code>~/work/shop</code> 里已经有两个 clone：<code>api</code> 和 <code>web</code>。bitgit 把这个目录叫<em>项目</em>；一个<em>任务</em>就是一件事，用票号命名。</p>
+
+<ol class="steps">
+<li>
+<p><strong>描述一次项目。</strong><code>init</code> 只看下一层已有的 clone，写出 <code>.bitgit.toml</code>，不联网。</p>
+<div class="code"><pre class="console"><code>$ cd ~/work/shop
+$ bitgit init
+wrote /Users/x/work/shop/.bitgit.toml
+  api  https://github.com/acme/api.git
+  web  https://github.com/acme/web.git</code></pre></div>
+</li>
+<li>
+<p><strong>开一个任务。</strong>第一行是任务目录，之后每个 repo 一行：名字、分支、起点提交、路径。</p>
+<div class="code"><pre class="console"><code>$ bitgit run PROJ-70
+/Users/x/work/shop/.agents/PROJ-70
+  api  agent/PROJ-70  7a93866e09cb  /Users/x/work/shop/.agents/PROJ-70/api
+  web  agent/PROJ-70  011bf34ad23b  /Users/x/work/shop/.agents/PROJ-70/web</code></pre></div>
+<p>重复运行是安全的：任务已存在时会接着用，在 stderr 打印 <code>bitgit: resuming task PROJ-70</code>，输出同一个目录，里面未提交的改动原样保留。</p>
+</li>
+<li>
+<p><strong>照常干活。</strong>任务里每个 repo 都是普通 clone，在自己的分支上。</p>
+<div class="code"><pre class="console"><code>$ cd .agents/PROJ-70/api
+$ git commit -qam "fix: retry limit"</code></pre></div>
+</li>
+<li>
+<p><strong>收尾。</strong>回到项目目录，<code>done --pr</code> 推送，给有提交的 repo 开 PR，然后删除任务目录。</p>
+<div class="code"><pre class="console"><code>$ cd ~/work/shop
+$ bitgit done PROJ-70 --pr
+pull requests:
+  api  created  https://github.com/acme/api/pull/1
+  web  skipped  (no commits ahead of base)
+deleted /Users/x/work/shop/.agents/PROJ-70
+manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-70-20261207T102238.json</code></pre></div>
+<p>只推送不开 PR 用 <code>--push</code>；已经自己推过了，直接 <code>bitgit done PROJ-70</code> 检查并删除。</p>
+</li>
+</ol>
+
+<p>忘了推送？<code>done</code> 不会删除任何会丢的东西。第一行说原因，<code>hint:</code> 行是下一步该执行的命令：</p>
+<div class="code"><pre class="console"><code>$ bitgit done PROJ-70
+bitgit: task PROJ-70: api would lose work; nothing deleted
+hint: bitgit done PROJ-70 --push (or --pr to open a pull request)
+/Users/x/work/shop/.agents/PROJ-70/api:
+  unpushed commits (1):
+    agent/PROJ-70:
+      5fe7e0cb49d5 fix: retry limit</code></pre></div>
+
+<p><code>done</code> 联网期间在 stderr 显示进度，stdout 不变。在终端里是一行原地刷新；在其他地方（agent、管道、CI）每一步打印开始和结束两行：</p>
+<div class="code"><pre class="text"><code>bitgit: checking api: https://github.com/acme/api.git
+bitgit: checking api: https://github.com/acme/api.git: done in 0.0s
+bitgit: pushing api: agent/PROJ-70
+bitgit: pushing api: agent/PROJ-70: done in 0.1s
+bitgit: opening a pull request for api: agent/PROJ-70
+bitgit: opening a pull request for api: agent/PROJ-70: done in 0.0s</code></pre></div>
+
+<h2 id="tasks">常见场景 <a class="anchor" href="#tasks" aria-label="本节链接">#</a></h2>
+
+<h3 id="some-repos">只取部分 repo <a class="anchor" href="#some-repos" aria-label="本节链接">#</a></h3>
+<p>不带 <code>--repo</code> 时，新任务包含 <code>.bitgit.toml</code> 里的全部 repo。可以只点名需要的，之后再加；后加的 repo 沿用任务的分支名和 base。</p>
+<div class="code"><pre class="console"><code>$ bitgit run PROJ-71 --repo api
+/Users/x/work/shop/.agents/PROJ-71
+  api  agent/PROJ-71  7a93866e09cb  /Users/x/work/shop/.agents/PROJ-71/api
+$ bitgit run PROJ-71 --repo web
+bitgit: resuming task PROJ-71
+/Users/x/work/shop/.agents/PROJ-71
+  web  agent/PROJ-71  011bf34ad23b  /Users/x/work/shop/.agents/PROJ-71/web</code></pre></div>
+
+<h3 id="branch-name">自定分支名 <a class="anchor" href="#branch-name" aria-label="本节链接">#</a></h3>
+<p>默认分支名是 <code>agent/&lt;task&gt;</code>（前缀是 <code>.bitgit.toml</code> 里的 <code>branch_prefix</code>）。用 <code>-b</code> 指定别的：</p>
+<div class="code"><pre class="console"><code>$ bitgit run PROJ-72 -b feat/PROJ-72-retry --repo api
+/Users/x/work/shop/.agents/PROJ-72
+  api  feat/PROJ-72-retry  7a93866e09cb  /Users/x/work/shop/.agents/PROJ-72/api</code></pre></div>
+<p>分支名不能是 repo 的默认分支或任务的 base，<code>run</code> 会拒绝，因为 <code>done --push</code> 永远不会推它们。</p>
+
+<h3 id="other-base">从别的 base 起 <a class="anchor" href="#other-base" aria-label="本节链接">#</a></h3>
+<p>任务默认从 <code>.bitgit.toml</code> 里该 repo 的 <code>ref</code> 开始，没写就从远端默认分支开始。<code>--ref</code> 让任务的每个 repo 改从另一个分支开始，<code>done --pr</code> 也会把 PR 开到那个分支。</p>
+<p>某个 repo 没有这个分支时，<code>run</code> 会停下并说明：</p>
+<div class="code"><pre class="console"><code>$ bitgit run PROJ-74 --ref testing
+bitgit: 1 of 2 repos failed (web: no branch testing for --ref testing)
+hint: add refs = { testing = "&lt;branch&gt;" } to [[repo]] web in .bitgit.toml
+web: no branch testing for --ref testing
+  hint: add refs = { testing = "&lt;branch&gt;" } to [[repo]] web in .bitgit.toml</code></pre></div>
+<p>各 repo 给同一个 base 起了不同的名字时，在那个 repo 里加别名。这里 <code>web</code> 把它叫 <code>staging</code>：</p>
+<div class="code"><pre class="toml"><code>[[repo]]
+name = "web"
+url = "https://github.com/acme/web.git"
+refs = { testing = "staging" }</code></pre></div>
+<div class="code"><pre class="console"><code>$ bitgit run PROJ-74 --ref testing
+/Users/x/work/shop/.agents/PROJ-74
+  api  agent/PROJ-74  5d67f9e591c3  /Users/x/work/shop/.agents/PROJ-74/api
+  web  agent/PROJ-74  14179489d58a  /Users/x/work/shop/.agents/PROJ-74/web</code></pre></div>
+<p><code>api</code> 从它的 <code>testing</code> 分支开始，<code>web</code> 从 <code>staging</code> 开始，<code>web</code> 的 PR 也开到 <code>staging</code>。</p>
+
+<h3 id="existing-pr">给已开的 PR 追加提交 <a class="anchor" href="#existing-pr" aria-label="本节链接">#</a></h3>
+<p>用 <code>-b</code> 在 PR 的分支上开一个<strong>新</strong>任务，不要加 <code>--ref</code>。只有 stderr 出现 <code>continuing origin/…</code>，任务才接上了这个分支：</p>
+<div class="code"><pre class="console"><code>$ bitgit run PROJ-72-r2 -b feat/PROJ-72-retry --repo api
+bitgit: api: continuing origin/feat/PROJ-72-retry (010bea28a012)
+/Users/x/work/shop/.agents/PROJ-72-r2
+  api  feat/PROJ-72-retry  010bea28a012  /Users/x/work/shop/.agents/PROJ-72-r2/api
+$ git -C .agents/PROJ-72-r2/api commit -qam "fix: retry count"
+$ bitgit done PROJ-72-r2 --pr
+pull requests:
+  api  existing  https://github.com/acme/api/pull/7
+deleted /Users/x/work/shop/.agents/PROJ-72-r2
+manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-72-r2-20261207T102240.json</code></pre></div>
+<p><code>done --pr</code> 按分支查找开着的 PR，不管它的 base 是什么，报告 <code>existing</code>，不会再开第二个。这个分支有多个开着的 PR 时每个占一行，新提交都会出现在它们里面。</p>
+<p>没有 <code>continuing</code> 这一行，说明本地缓存还没见过这个分支（比如几秒前刚从别的机器推上去）。用 <code>bitgit done &lt;task&gt;</code> 删掉这个空任务，再带 <code>--fresh</code> 重跑同一条 <code>run</code>。</p>
+
+<h3 id="give-up">放弃任务 <a class="anchor" href="#give-up" aria-label="本节链接">#</a></h3>
+<p><code>--discard</code> 先列出会丢掉的内容，然后照样删除：</p>
+<div class="code"><pre class="console"><code>$ bitgit done PROJ-77 --discard
+discarding:
+/Users/x/work/shop/.agents/PROJ-77/api:
+  unpushed commits (1):
+    agent/PROJ-77:
+      5c7b41456b86 wip: try another parser
+  uncommitted files (1):
+    ?? notes.txt
+deleted /Users/x/work/shop/.agents/PROJ-77
+manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-77-20261207T102241.json</code></pre></div>
+
+<h3 id="parallel">多个任务并行 <a class="anchor" href="#parallel" aria-label="本节链接">#</a></h3>
+<p>任务之间是互相独立的 clone，可以同时开任意多个：每个任务目录配一个终端、一个编辑器窗口或一个 agent。<code>status</code> 列出它们，以及共用的 Store 和模板：</p>
+<div class="code"><pre class="console"><code>$ bitgit status
+/Users/x/work/shop
+  PROJ-71  active  /Users/x/work/shop/.agents/PROJ-71
+    api  ready  agent/PROJ-71  7a93866e09cb  https://github.com/acme/api.git
+    web  ready  agent/PROJ-71  011bf34ad23b  https://github.com/acme/web.git
+  PROJ-75  active  /Users/x/work/shop/.agents/PROJ-75
+    api  ready  agent/PROJ-75  7a93866e09cb  https://github.com/acme/api.git
+stores:
+  github.com-acme-api  fetched 2026-12-07T10:22:36+00:00  https://github.com/acme/api.git
+  github.com-acme-web  fetched 2026-12-07T10:22:36+00:00  https://github.com/acme/web.git
+templates:
+  github.com-acme-api  0m old
+  github.com-acme-web  0m old</code></pre></div>
+<p>很多任务同时 fetch 时，Store 只向 GitHub 发一次请求，再分给它们。</p>
+<p>脚本和 agent 可以要 JSON：<code>run</code>、<code>status</code>、<code>gc</code>、<code>doctor</code> 支持 <code>--json</code>；<code>done</code> 只在带 <code>--pr</code> 时支持。</p>
+<div class="code"><pre class="console"><code>$ bitgit run PROJ-73 --repo api --json
+{
+  "task": "PROJ-73",
+  "cwd": "/Users/x/work/shop/.agents/PROJ-73",
+  "resumed": false,
+  "repos": [
+    {
+      "name": "api",
+      "path": "/Users/x/work/shop/.agents/PROJ-73/api",
+      "branch": "agent/PROJ-73",
+      "current_branch": "agent/PROJ-73",
+      "base_sha": "7a93866e09cbde04bfdc502c96050f6f922116e8"
+    }
+  ]
+}</code></pre></div>
+
+<h2 id="done"><code>done</code> 的安全检查 <a class="anchor" href="#done" aria-label="本节链接">#</a></h2>
+
+<p><code>done</code> 只看内容，从不看分支名。只要有东西会丢，它就停下、什么都不删，退出码为 1。</p>
+
+<h3 id="done-blocks">什么会被拦 <a class="anchor" href="#done-blocks" aria-label="本节链接">#</a></h3>
+<ul>
+  <li>未提交或未跟踪的文件。</li>
+  <li>远端没有的提交，不管在哪个分支、tag 还是 detached HEAD 上。</li>
+  <li>非空的 stash。</li>
+  <li>进行中的 rebase、merge、cherry-pick 等操作。</li>
+  <li>额外的 linked worktree。</li>
+</ul>
+<p>多 repo 的任务要么全过、要么全留：只要一个 repo 没通过，所有 repo 都保留。</p>
+
+<h3 id="done-fixes">每种提示怎么处理 <a class="anchor" href="#done-fixes" aria-label="本节链接">#</a></h3>
+<p>第一行说原因，<code>hint:</code> 行是下一步命令，其余列出会丢的内容。</p>
+
+<div class="table-wrap"><table>
+  <thead><tr><th>看到的提示</th><th>怎么处理</th></tr></thead>
+  <tbody>
+    <tr><td class="wrap"><code>unpushed commits</code>，hint 是 <code>bitgit done &lt;task&gt; --push (or --pr …)</code></td><td>只是提交还没推。带 <code>--pr</code> 或 <code>--push</code> 重跑。</td></tr>
+    <tr><td class="wrap"><code>uncommitted files</code> 或 <code>stashes</code>，hint 提到 <code>--discard</code></td><td>要留的先提交（stash 先 pop），再 <code>done --push</code>。确定要扔才用 <code>--discard</code>。</td></tr>
+    <tr><td class="wrap"><code>--push will not push main: it is this repo's default or base branch</code></td><td>提交落在了 base 分支上。执行 hint 里的 <code>git -C … branch -m main &lt;task&gt;-main</code>，再 <code>done --push</code>。</td></tr>
+    <tr><td class="wrap"><code>origin already has it and this clone never pushed it; move its commits</code></td><td>同名分支是别人的。按 hint 给自己的分支改名，再 <code>done --push</code>。</td></tr>
+    <tr><td class="wrap"><code>origin already has it and this clone never pushed it; if it is yours to push</code></td><td>你检出了远端已有的分支并在上面提交了。确实该由你更新的话，执行 hint 里的 <code>git -C … push origin &lt;branch&gt;</code>，再 <code>bitgit done &lt;task&gt;</code>。不要改名，改名会开出第二个 PR。</td></tr>
+    <tr><td class="wrap"><code>origin has commits on it this clone does not have</code></td><td>接上的分支在远端又有了新提交。执行 hint 里的 <code>git -C … pull --rebase origin &lt;branch&gt;</code>，解决冲突后重跑 <code>done</code>。pull 没拉到东西时，先 <code>bitgit sync</code> 再 pull。</td></tr>
+    <tr><td class="wrap"><code>cannot verify: push of … failed</code></td><td>git 拒绝了推送，通常是这期间有人推了同一个分支。rebase 方式 pull 之后重跑 <code>done</code>。</td></tr>
+    <tr><td class="wrap"><code>could not ask &lt;url&gt; whether it has them</code></td><td>网络或认证问题。用 <code>git ls-remote &lt;push url&gt;</code> 检查后重试。</td></tr>
+    <tr><td class="wrap">PR 那一行显示 <code>failed</code></td><td>分支已推送，任务保留。修好 <code>gh</code> 的问题（如 <code>gh auth status</code>）后重跑 <code>done --pr</code>。</td></tr>
+  </tbody>
+</table></div>
+
+<p>其中两种的完整过程。提交落在了 base 分支上：</p>
+<div class="code"><pre class="console"><code>$ bitgit done PROJ-75 --push
+bitgit: task PROJ-75: api would lose work; nothing deleted
+hint: git -C '/Users/x/work/shop/.agents/PROJ-75/api' branch -m main PROJ-75-main, then bitgit done PROJ-75 --push
+/Users/x/work/shop/.agents/PROJ-75/api:
+  unpushed commits (1):
+    main:
+      bdc4c12b76d2 fix: typo
+  --push will not push main: it is this repo's default or base branch; move its commits: git -C '/Users/x/work/shop/.agents/PROJ-75/api' branch -m main PROJ-75-main
+$ git -C .agents/PROJ-75/api branch -m main PROJ-75-main
+$ bitgit done PROJ-75 --push
+deleted /Users/x/work/shop/.agents/PROJ-75
+manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-75-20261207T102244.json</code></pre></div>
+<p>接上的分支在这期间被 reviewer 推了新提交。第一次 pull 来自本地缓存，可能落后最多 30 秒，<code>sync</code> 会刷新它：</p>
+<div class="code"><pre class="console"><code>$ bitgit done PROJ-79 --push
+bitgit: task PROJ-79: api would lose work; nothing deleted
+hint: git -C '/Users/x/work/shop/.agents/PROJ-79/api' pull --rebase origin feat/PROJ-72-retry, then bitgit done PROJ-79 --push
+/Users/x/work/shop/.agents/PROJ-79/api:
+  unpushed commits (1):
+    feat/PROJ-72-retry:
+      c8a58f5bf7d5 fix: more
+  --push will not push feat/PROJ-72-retry: origin has commits on it this clone does not have; bring them in: git -C '/Users/x/work/shop/.agents/PROJ-79/api' pull --rebase origin feat/PROJ-72-retry
+$ bitgit sync
+api: store fetched, template refreshed
+web: store fetched, template refreshed
+$ git -C .agents/PROJ-79/api pull -q --rebase origin feat/PROJ-72-retry
+$ bitgit done PROJ-79 --push
+deleted /Users/x/work/shop/.agents/PROJ-79
+manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-79-20261207T102249.json</code></pre></div>
+
+<h3 id="push-rules"><code>--push</code> 绝不推什么 <a class="anchor" href="#push-rules" aria-label="本节链接">#</a></h3>
+<p><code>--push</code>（以及 <code>--pr</code>）把每个有未推送提交的分支推到 <code>origin</code> 上的同名分支。以下永远不推：</p>
+<ul>
+  <li>远端的默认分支。</li>
+  <li>任务的 base（<code>--ref</code>，或 <code>.bitgit.toml</code> 里的 <code>ref</code>）。</li>
+  <li><code>refs</code> 别名指向的分支。</li>
+  <li>远端已有、但不是从这个 clone 推上去的分支。例外是用 <code>run -b</code> 接上的分支，只要是快进就推。</li>
+  <li>任何不是快进的更新。</li>
+</ul>
+<p>只要有一个分支推不了，或者有推送解决不了的问题（未提交的文件、stash），就一个都不推。bitgit 从不强推。</p>
+
+<h2 id="config">配置 <a class="anchor" href="#config" aria-label="本节链接">#</a></h2>
+
+<p><code>.bitgit.toml</code> 放在项目目录里。<code>bitgit init</code> 写出初版，之后手工编辑。完整示例：</p>
+<div class="code"><pre class="toml"><code>[project]
+name = "shop"
+
+[[repo]]
+name = "api"
+url = "git@github.com:acme/api.git"
+ref = "main"
+sparse = ["src"]
+setup = "pnpm install --frozen-lockfile"
+
+[[repo]]
+name = "web"
+url = "git@github.com:acme/web.git"
+refs = { testing = "staging" }
+
+[task]
+branch_prefix = "agent"
+
+[pr]
+title_prefix = { testing = "[WIP] " }</code></pre></div>
+
+<h3 id="config-fields"><code>.bitgit.toml</code> 字段 <a class="anchor" href="#config-fields" aria-label="本节链接">#</a></h3>
+<div class="table-wrap"><table>
+  <thead><tr><th>字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>[project] name</code></td><td>项目名，用在归档文件名里。</td></tr>
+    <tr><td><code>[[repo]] name</code></td><td>repo 在任务目录里的目录名，也是 <code>--repo</code> 用的名字。</td></tr>
+    <tr><td><code>[[repo]] url</code></td><td>远端 URL。推送和 PR 用它，本地 Store 也按它区分。</td></tr>
+    <tr><td><code>[[repo]] ref</code></td><td>可选，默认 base：分支名、<code>"sha:&lt;sha&gt;"</code> 或 <code>"tag:v2.3"</code>。省略时用远端默认分支。</td></tr>
+    <tr><td><code>[[repo]] refs</code></td><td>可选，<code>run --ref</code> 的别名表：<code>{ testing = "staging" }</code> 让 <code>--ref testing</code> 在这个 repo 用 <code>staging</code>。没列出的名字就是同名分支。</td></tr>
+    <tr><td><code>[[repo]] sparse</code></td><td>可选，sparse-checkout（cone 模式，只能写目录）。repo 根目录的文件总是在。</td></tr>
+    <tr><td><code>[[repo]] setup</code></td><td>可选，在模板里执行一次的命令；每个任务 clone 一开始就带着它的产物。</td></tr>
+    <tr><td><code>[task] branch_prefix</code></td><td>默认分支名是 <code>&lt;branch_prefix&gt;/&lt;task&gt;</code>，默认 <code>agent</code>。</td></tr>
+    <tr><td><code>[pr] title_prefix</code></td><td>可选，按 base 给新 PR 的标题加前缀，见下文。</td></tr>
+  </tbody>
+</table></div>
+<p>未知字段会报错，拼错不会被悄悄忽略。</p>
+
+<h3 id="title-prefix">PR 标题前缀 <a class="anchor" href="#title-prefix" aria-label="本节链接">#</a></h3>
+<p><code>[pr] title_prefix</code> 给开到某个 base 的新 PR 的标题加固定前缀。键匹配任务的 <code>--ref</code> 名字，或这个 PR 的 base 分支名（没给 <code>--ref</code> 时就是默认分支）。值加在 <code>gh pr create --fill</code> 算出的标题前面，不会重复添加。按上面的示例，用 <code>--ref testing</code> 开的任务执行 <code>done --pr</code> 时调用：</p>
+<div class="code"><pre class="text"><code>gh pr create --repo acme/web --head agent/PROJ-74 --base staging --title [WIP] feat: banner --fill</code></pre></div>
+<p>正文仍然来自 <code>--fill</code>，已有 PR 的标题不会被改。</p>
+
+<h3 id="setup"><code>setup</code> 和 <code>sparse</code> <a class="anchor" href="#setup" aria-label="本节链接">#</a></h3>
+<p><code>setup</code> 在 repo 的模板里执行，模板建立时执行一次，之后每次重建模板再执行。任务 clone 是模板的副本，所以一开始就带着装好的依赖，不额外花时间。两条规则：</p>
+<ul>
+  <li>只放与路径无关的产物，比如 <code>node_modules</code>。记录了绝对路径的目录（如 Python 的 <code>.venv</code>）复制后会失效，要在任务 clone 里自己装。</li>
+  <li>产物必须被 repo 的 <code>.gitignore</code> 忽略，否则 <code>done</code> 会把它们当成未提交的文件而拒绝。</li>
+  <li><code>setup</code> 需要文件系统支持写时复制。不支持时没有模板，任务 clone 是普通的 <code>clone --local</code> 副本，<code>setup</code> 不会执行：依赖要在每个任务 clone 里自己装。</li>
+</ul>
+<p><code>sparse</code> 只检出部分目录。<code>sparse = ["src"]</code> 加上面的 <code>setup</code> 时，<code>api</code> 的任务 clone 里只有根目录文件、<code>src</code> 和装好的 <code>node_modules</code>：</p>
+<div class="code"><pre class="console"><code>$ bitgit run PROJ-91 --repo api
+/Users/x/work/shop/.agents/PROJ-91
+  api  agent/PROJ-91  7a93866e09cb  /Users/x/work/shop/.agents/PROJ-91/api
+$ ls -1A .agents/PROJ-91/api
+.git
+.gitignore
+README.md
+node_modules
+src</code></pre></div>
+<p>有写时复制时工作区文件本来就不额外占空间，所以 <code>sparse</code> 主要对超大工作区和不支持写时复制的文件系统有用。测试需要完整工作区的 repo 不要开。</p>
+
+<h3 id="global-config">全局设置 <a class="anchor" href="#global-config" aria-label="本节链接">#</a></h3>
+<p>整台机器的设置在 <code>~/.bitgit/config.toml</code>（在 <code>BITGIT_HOME</code> 里）。这个文件可以没有，下面是默认值：</p>
+<div class="code"><pre class="toml"><code>[freshness]
+ttl = "30s"        # how long a store fetch counts as fresh
+
+[template]
+max_age = "24h"    # run refreshes a template older than this
+
+[update]
+check = true       # daily check for a new release</code></pre></div>
+<p>时长要带单位：<code>s</code>、<code>m</code>、<code>h</code> 或 <code>d</code>。<code>ttl</code> 是 Store 一次拉取在多久内算新鲜；<code>max_age</code> 是模板超过多久后 <code>run</code> 会刷新它；<code>check</code> 控制每天一次的新版本检查。</p>
+<div class="table-wrap"><table>
+  <thead><tr><th>环境变量</th><th>作用</th></tr></thead>
+  <tbody>
+    <tr><td><code>BITGIT_HOME</code></td><td>Store、模板、归档和日志的位置，默认 <code>~/.bitgit</code>。必须和项目在同一个卷上。</td></tr>
+    <tr><td><code>BITGIT_NO_UPDATE_CHECK=1</code></td><td>关掉更新检测和提示。</td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="maintenance">维护 <a class="anchor" href="#maintenance" aria-label="本节链接">#</a></h2>
+
+<div class="table-wrap"><table>
+  <thead><tr><th>命令</th><th>作用</th></tr></thead>
+  <tbody>
+    <tr><td><code>bitgit status [&lt;task&gt;]</code></td><td>列出任务、Store 和模板。</td></tr>
+    <tr><td><code>bitgit status --metrics</code></td><td>另加磁盘占用、任务启动耗时、fetch 次数，以及 <code>done</code> 被拦的次数。</td></tr>
+    <tr><td><code>bitgit sync [&lt;project&gt;]</code></td><td>立即刷新项目的所有 Store 和模板。</td></tr>
+    <tr><td><code>bitgit gc</code></td><td>增量 repack、重建模板、清理被中断的命令留下的目录。</td></tr>
+    <tr><td><code>bitgit doctor [--fix]</code></td><td>检查环境。<code>--fix</code> 修复 bitgit 二进制挪位置后失效的路径和模板设置。</td></tr>
+    <tr><td><code>bitgit upgrade [--check]</code></td><td>查最新版本，按安装方式升级。</td></tr>
+  </tbody>
+</table></div>
+
+<div class="code"><pre class="console"><code>$ bitgit sync
+api: store fetched, template refreshed
+web: store fetched, template refreshed
+$ bitgit gc
+github.com-acme-api: packs 0 -&gt; 1 (0 -&gt; 3106 bytes), 1 template(s) rebuilt
+github.com-acme-web: packs 0 -&gt; 1 (0 -&gt; 896 bytes), 1 template(s) rebuilt
+skipped /Users/x/.bitgit/templates/github.com-acme-api: template not rebuilt: no registered project uses it
+skipped /Users/x/.bitgit/templates/.trash-V3THOLe1q51O: being deleted in the background</code></pre></div>
+<p><code>skipped</code> 行只是说明。这里一个模板是 <code>api</code> 加上 <code>sparse</code> 之前建的，已经没有项目在用；另一个目录还在被之前的命令在后台删除。</p>
+<p><code>sync</code> 可以接项目目录作参数，所以能放进 cron 或 launchd 给 Store 预热，比如每 15 分钟一次：</p>
+<div class="code"><pre class="text"><code>*/15 * * * * /opt/homebrew/bin/bitgit sync /Users/x/work/shop</code></pre></div>
+<p><code>status --metrics</code> 里一个 repo 的部分：</p>
+<div class="code"><pre class="text"><code>  github.com-acme-api
+    disk (apparent): store 36.1 KiB, templates 64.9 KiB, task clones 31.4 KiB in 1
+    task starts: 12 (cow 12, fallback 0), p50 143ms, p95 328ms
+    remote fetches: 4 (0 failed), ~2.2 KiB transferred; per task start: 0.33 fetches, ~190 B
+    transparent fetches: 2, 2 within TTL (100%)
+    done blocked: 9</code></pre></div>
+
+<h3 id="updates">更新 <a class="anchor" href="#updates" aria-label="本节链接">#</a></h3>
+<p>bitgit 每天最多一次用 <code>git ls-remote --tags</code> 列出公开仓库的 <code>v*</code> tag，在后台进程里做，不拖慢命令。除此之外不发送任何东西，检查失败就等第二天。有新版本时，<code>run</code> 和 <code>done</code> 在 stderr 多打一行（每个版本每天最多一次；stdout 和 <code>--json</code> 不变）：</p>
+<div class="code"><pre class="text"><code>bitgit: 0.0.2 is available (you have 0.0.1); run: bitgit upgrade</code></pre></div>
+<p><code>doctor</code> 的 <code>update</code> 行总是显示当前状态：</p>
+<div class="code"><pre class="text"><code>warn  update: 0.0.2 is available (you have 0.0.1)
+      hint: bitgit upgrade</code></pre></div>
+<p><code>bitgit upgrade --check</code> 只报告；<code>bitgit upgrade</code> 先打印命令再执行：</p>
+<div class="code"><pre class="console"><code>$ bitgit upgrade --check
+current  0.0.1 (1f83d19 2026-12-07)
+latest   0.0.2
+install  source checkout /Users/x/src/bitgit (at 1f83d196d0a0, built from 1f83d19)
+upgrade  cargo install --locked --path /Users/x/src/bitgit</code></pre></div>
+<div class="table-wrap"><table>
+  <thead><tr><th>安装方式</th><th><code>bitgit upgrade</code> 执行</th></tr></thead>
+  <tbody>
+    <tr><td>Homebrew</td><td><code>brew upgrade bitgit</code></td></tr>
+    <tr><td><code>cargo install --git</code></td><td><code>cargo install --locked --git https://github.com/gq-guo/bitgit.git --tag &lt;new tag&gt;</code></td></tr>
+    <tr><td>源码目录</td><td><code>cargo install --locked --path &lt;checkout&gt;</code>。源码目录没有新提交时会停下，提示先 <code>git pull</code>。</td></tr>
+    <tr><td>手工安装的预编译包</td><td>不执行。只报告新版本，按原来的方式下载新包。</td></tr>
+  </tbody>
+</table></div>
+<p>升级后会执行一次 <code>bitgit doctor --fix</code>，让已有任务 clone 里记录的 bitgit 路径继续可用。</p>
+<p>关掉检查和提示（手动 <code>bitgit upgrade</code> 仍然可用）：设置 <code>BITGIT_NO_UPDATE_CHECK=1</code>，或在 <code>~/.bitgit/config.toml</code> 里写：</p>
+<div class="code"><pre class="toml"><code>[update]
+check = false</code></pre></div>
+
+<h3 id="errors">常见报错 <a class="anchor" href="#errors" aria-label="本节链接">#</a></h3>
+<p>bitgit 的每个错误第一行是原因，<code>hint:</code> 行是可以试的命令。整体不对劲时先跑 <code>bitgit doctor</code>，按它的 <code>FAIL</code> 和 <code>warn</code> 行处理。</p>
+<div class="table-wrap"><table>
+  <thead><tr><th>报错</th><th>原因和处理</th></tr></thead>
+  <tbody>
+    <tr><td class="wrap"><code>no .bitgit.toml in /Users/x or any parent directory</code></td><td>不在项目里。<code>cd</code> 进项目目录，或在那里先跑一次 <code>bitgit init</code>。</td></tr>
+    <tr><td class="wrap"><code>no repo named "docs" in .bitgit.toml (repos: api, web)</code></td><td><code>--repo</code> 拼错了，或者这个 repo 还没写进 <code>.bitgit.toml</code>。</td></tr>
+    <tr><td class="wrap"><code>invalid task id "PROJ 90": only ASCII letters, digits, '-', '_' and '.' are allowed</code></td><td>用票号或简短的 slug。</td></tr>
+    <tr><td class="wrap"><code>-b main is this repo's default or base branch; done --push never pushes it</code></td><td>换一个分支名。</td></tr>
+    <tr><td class="wrap"><code>no branch testing for --ref testing</code></td><td>给这个 repo 加 <code>refs</code> 别名（<a href="#other-base">见上文</a>），或用 <code>--repo</code> 不带上它。</td></tr>
+    <tr><td class="wrap">项目和 <code>BITGIT_HOME</code> 不在同一个卷上</td><td><code>run</code> 会停下；按 hint 执行 <code>export BITGIT_HOME=&lt;项目所在卷&gt;/.bitgit</code>。项目在外接盘、容器挂载、NFS 或 tmpfs 上时会遇到。</td></tr>
+    <tr><td class="wrap"><code>git fetch</code> 拿不到几秒前刚推的提交</td><td>本地 Store 30 秒内算新鲜。先 <code>bitgit sync</code>，再 <code>git fetch</code>。</td></tr>
+    <tr><td class="wrap"><code>doctor</code> 报 uploadpack 路径失效</td><td>bitgit 二进制挪了位置。执行 <code>bitgit doctor --fix</code>。</td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="agents">给 AI agent 用 <a class="anchor" href="#agents" aria-label="本节链接">#</a></h2>
+
+<p>bitgit 自带一个 agent skill：<code>skills/bitgit/SKILL.md</code>，一份 Claude Code 能读的简短操作规程（英文）。装上之后，agent 在任何有 <code>.bitgit.toml</code> 的项目里都会用 <code>bitgit run</code> 开任务，而不是 <code>git worktree add</code> 或重新 clone，最后用 <code>bitgit done</code> 收尾。</p>
+<p>安装方法是把 skill 链接到 Claude Code 的 skills 目录。Homebrew 装的在 <code>$(brew --prefix)/share/bitgit/skills/bitgit</code>；预编译包和源码里在 <code>skills/bitgit</code>：</p>
+<div class="code"><pre class="bash"><code>mkdir -p ~/.claude/skills
+ln -sfn "$(brew --prefix)/share/bitgit/skills/bitgit" ~/.claude/skills/bitgit   # Homebrew
+ln -sfn "$PWD/skills/bitgit" ~/.claude/skills/bitgit                          # 在解压的包或源码目录里执行</code></pre></div>
+<p>其他 agent 也可以把这份文件当作指令给它。skill 要求 agent：</p>
+<ul>
+  <li>只有从当前目录往上找到 <code>.bitgit.toml</code> 才用 bitgit；没有用户同意，不执行 <code>bitgit init</code>。</li>
+  <li>用 <code>bitgit run &lt;task&gt; --json</code> 开始，只在返回的每个 repo 的 <code>path</code> 里干活，绝不动项目根目录下用户自己的 clone。</li>
+  <li>任务用票号命名，只列出要改的 repo；用户要求特定分支名时用 <code>-b</code>，要求换 base 时才用 <code>--ref</code>。</li>
+  <li>更新已开的 PR 时，用 <code>-b &lt;它的分支&gt;</code> 开新任务，并确认有 <code>continuing</code> 那一行。</li>
+  <li>用 <code>done --pr</code> 或 <code>done --push</code> 收尾，推送前按用户的规矩确认；<code>done</code> 拒绝时按 <code>hint:</code> 行处理。</li>
+  <li>除非用户明确说要扔掉，否则不用 <code>--discard</code>；不强推；不手工删任务目录；没要求不改 <code>.bitgit.toml</code>；不自行执行 <code>bitgit upgrade</code>。</li>
+</ul>
+<div class="note"><p><strong>提示</strong> PR 正文只来自提交信息（<code>gh pr create --fill</code>）。项目要求模板或签名行时，让 agent 在 <code>done --pr</code> 之后用 <code>gh pr edit &lt;url&gt; --body …</code> 补上，URL 就是 <code>done</code> 打印的那个。</p></div>
+<p>带 <code>--pr --json</code> 时，<code>done</code> 用 agent 好读的格式报告结果：</p>
+<div class="code"><pre class="console"><code>$ bitgit done PROJ-93 --pr --json
+{
+  "task": "PROJ-93",
+  "deleted": true,
+  "archived": "/Users/x/.bitgit/archive/shop-c54024b3-PROJ-93-20261207T102307.json",
+  "repos": [
+    {
+      "name": "api",
+      "pr_url": "https://github.com/acme/api/pull/1",
+      "pr_state": "created"
+    }
+  ]
+}</code></pre></div>
+
+<h2 id="how">工作原理 <a class="anchor" href="#how" aria-label="本节链接">#</a></h2>
+
+<figure>
+  <div class="diagram"><img src="../architecture.svg" alt="bitgit 架构图：CLI 读取 .bitgit.toml；每个 repo 一个 Store，只有它从 GitHub 拉取；热模板由 Store 克隆而来；任务 clone 是写时复制副本，git fetch 经 bitgit upload-pack 走 Store，git push 直连 GitHub。" width="820" height="676" loading="lazy"></div>
+  <figcaption>Store 和模板在 <code>BITGIT_HOME</code> 里；任务 clone 在项目目录里。</figcaption>
+</figure>
+<ul>
+  <li><strong>Store。</strong>每个 repo 在本机一个 bare 仓库，位于 <code>~/.bitgit/stores/</code>。只有它从 GitHub 拉取，只拉分支和 tag，靠锁保证同一时间只有一个进程写。</li>
+  <li><strong>模板。</strong>每个 repo 一个从 Store 用硬链接 clone 出来并已检出的副本，<code>setup</code> 在这里执行一次。</li>
+  <li><strong>任务 clone。</strong><code>bitgit run</code> 用写时复制复制模板，之后改动过的文件才占新空间。不支持写时复制时退回 <code>git clone --local</code>，对象仍通过硬链接共享。</li>
+  <li><strong>fetch。</strong>任务 clone 的 <code>origin</code> 经 <code>bitgit upload-pack</code> 从 Store 拉取；Store 超过 30 秒的新鲜期时先从 GitHub 拉一次。很多任务同时 fetch 只产生一次网络请求。</li>
+  <li><strong>push。</strong><code>git push</code> 用 push URL 直连 GitHub；<code>gh</code> 也按这个 URL 识别 repo。</li>
+  <li><strong>done。</strong><code>bitgit done</code> 检查每个 repo，按要求推送、开 PR，把推过的分支记进 Store，然后把任务目录改名、交给后台删除，命令立即返回。</li>
+</ul>
+
+<h2 id="limits">已知限制 <a class="anchor" href="#limits" aria-label="本节链接">#</a></h2>
+<ul>
+  <li><code>gh pr checkout &lt;n&gt;</code> 拉不到 fork 来的 PR，因为 Store 不拉 <code>refs/pull/*</code>；同一 repo 分支的 PR 没问题。fork 的 PR 这样取：
+<div class="code"><pre class="bash"><code>url=$(git remote get-url --push origin)
+git fetch "$url" refs/pull/&lt;n&gt;/head:pr-&lt;n&gt;
+git config branch.pr-&lt;n&gt;.remote "$url"
+git config branch.pr-&lt;n&gt;.merge refs/pull/&lt;n&gt;/head
+git switch pr-&lt;n&gt;</code></pre></div></li>
+  <li>任务 clone 不带依赖环境（<code>.venv</code>、<code>node_modules</code>、构建产物），除非 <code>setup</code> 提供。需要时按 repo 自己的方式安装。</li>
+  <li><code>git remote get-url origin</code> 返回本地 Store 路径，GitHub URL 在 <code>git remote get-url --push origin</code>。不要添加名为 <code>upstream</code> 或 <code>github</code> 的 remote，它们会让 <code>gh pr create --fill</code> 和 <code>done --pr</code> 失败。</li>
+  <li><code>git fetch</code> 最多可能落后 30 秒。<code>run --fresh</code> 只对新任务或新加的 repo 生效；刷新已有任务用 <code>bitgit sync</code>。</li>
+  <li><code>--pr</code> 只支持 github.com，不支持 GitHub Enterprise。不设 draft、reviewer、label；标题和正文来自提交。</li>
+  <li>只支持 macOS 和 Linux。</li>
+</ul>
+
+<footer>
+  <p>bitgit 以 <a href="https://github.com/gq-guo/bitgit/blob/main/LICENSE">MIT 许可证</a>开源。源码、issue 和发布：<a href="https://github.com/gq-guo/bitgit">github.com/gq-guo/bitgit</a>。</p>
+</footer>
+</main>
+</div>
+</body>
+</html>

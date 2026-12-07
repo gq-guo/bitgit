@@ -1,0 +1,607 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bitgit: a separate git clone for every task</title>
+<meta name="description" content="bitgit gives every development task, and every coding agent, its own set of git clones in about two seconds, sharing one local object store per repo.">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="alternate" hreflang="zh-CN" href="zh/index.html">
+<link rel="stylesheet" href="assets/site.css">
+<script src="assets/site.js"></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+
+<header class="topbar">
+  <a class="brand" href="index.html"><img src="icon.svg" alt="" width="28" height="28">bitgit <span class="ver">0.0.1</span></a>
+  <span class="spacer"></span>
+  <nav aria-label="Site">
+    <a href="zh/index.html" hreflang="zh-CN" lang="zh-CN">简体中文</a>
+    <button type="button" id="theme" data-auto="Theme: auto" data-light="Theme: light" data-dark="Theme: dark" data-mode="auto">Theme: auto</button>
+    <a href="https://github.com/gq-guo/bitgit">GitHub</a>
+  </nav>
+</header>
+
+<div class="layout">
+<aside class="toc" aria-label="On this page">
+<details open>
+<summary>On this page</summary>
+<ol>
+  <li><a href="#what">What it is</a></li>
+  <li><a href="#install">Install</a></li>
+  <li><a href="#quick-start">Quick start</a></li>
+  <li><a href="#tasks">Everyday tasks</a>
+    <ol>
+      <li><a href="#some-repos">Only some repos</a></li>
+      <li><a href="#branch-name">Your own branch name</a></li>
+      <li><a href="#other-base">Start from another base</a></li>
+      <li><a href="#existing-pr">Add commits to an open PR</a></li>
+      <li><a href="#give-up">Give up on a task</a></li>
+      <li><a href="#parallel">Several tasks at once</a></li>
+    </ol>
+  </li>
+  <li><a href="#done">What done checks</a>
+    <ol>
+      <li><a href="#done-blocks">What stops it</a></li>
+      <li><a href="#done-fixes">Each message and its fix</a></li>
+      <li><a href="#push-rules">What --push never pushes</a></li>
+    </ol>
+  </li>
+  <li><a href="#config">Configuration</a>
+    <ol>
+      <li><a href="#config-fields">.bitgit.toml fields</a></li>
+      <li><a href="#title-prefix">PR title prefix</a></li>
+      <li><a href="#setup">setup and sparse</a></li>
+      <li><a href="#global-config">Global settings</a></li>
+    </ol>
+  </li>
+  <li><a href="#maintenance">Maintenance</a>
+    <ol>
+      <li><a href="#updates">Updates</a></li>
+      <li><a href="#errors">Common errors</a></li>
+    </ol>
+  </li>
+  <li><a href="#agents">Use with AI agents</a></li>
+  <li><a href="#how">How it works</a></li>
+  <li><a href="#limits">Known limitations</a></li>
+</ol>
+</details>
+</aside>
+
+<main id="content">
+
+<h1>bitgit</h1>
+<p class="lead">A separate set of git clones for every development task, ready in about two seconds. Built for running several coding agents, or several branches of your own work, side by side.</p>
+
+<h2 id="what">What it is <a class="anchor" href="#what" aria-label="Link to this section">#</a></h2>
+
+<p>When several tasks run at once in one project, each needs its own working copy. The usual choices both hurt:</p>
+<ul>
+  <li><strong><code>git worktree</code></strong> shares one repository between tasks. Stashes, local branches, config and hooks leak from one task to another, and a branch can be checked out in only one worktree, so a second task cannot <code>git checkout main</code>.</li>
+  <li><strong>A full clone per task</strong> is independent, but slow and large: every task downloads and stores the whole history again.</li>
+</ul>
+<p>bitgit keeps the independence of a full clone and drops the cost:</p>
+<ul>
+  <li>Each repo has <strong>one object store on the machine</strong>, the only thing that talks to GitHub for fetching.</li>
+  <li>A task clone is a <strong>copy-on-write copy</strong> of a ready-made template (APFS clonefile on macOS, reflink on Linux). It takes about 2 seconds and about 2 MB, whatever the size of the repo.</li>
+  <li><code>git fetch</code> inside a task clone goes through the local store and only downloads what is new; <code>git push</code> goes straight to GitHub.</li>
+  <li><code>bitgit done</code> checks that nothing would be lost, pushes, opens pull requests, and deletes the task.</li>
+</ul>
+<p>Every clone is a normal git repository: <code>git</code>, <code>gh</code>, your editor and your agent work in it as usual.</p>
+
+<h2 id="install">Install <a class="anchor" href="#install" aria-label="Link to this section">#</a></h2>
+
+<p>macOS and Linux only. Prebuilt packages exist for:</p>
+<div class="table-wrap"><table>
+  <thead><tr><th>Platform</th><th>Target</th></tr></thead>
+  <tbody>
+    <tr><td>macOS 11 or newer, Apple silicon</td><td><code>aarch64-apple-darwin</code></td></tr>
+    <tr><td>macOS 10.12 or newer, Intel</td><td><code>x86_64-apple-darwin</code></td></tr>
+    <tr><td>Linux arm64, glibc 2.35 or newer (Ubuntu 22.04, Debian 12, …)</td><td><code>aarch64-unknown-linux-gnu</code></td></tr>
+    <tr><td>Linux x86_64, glibc 2.35 or newer</td><td><code>x86_64-unknown-linux-gnu</code></td></tr>
+  </tbody>
+</table></div>
+
+<h3 id="install-brew">Homebrew</h3>
+<p>Installs the prebuilt binary from the <a href="https://github.com/gq-guo/homebrew-tap"><code>gq-guo/homebrew-tap</code></a> tap; Rust is not needed.</p>
+<div class="code"><pre class="bash"><code>brew install gq-guo/tap/bitgit</code></pre></div>
+<p>If Homebrew says <code>Refusing to load formula ... from untrusted tap</code>, run <code>brew trust gq-guo/tap</code> and install again.</p>
+
+<h3 id="install-prebuilt">Prebuilt package</h3>
+<p>From <a href="https://github.com/gq-guo/bitgit/releases">Releases</a>, checked against <code>SHA256SUMS</code>:</p>
+<div class="code"><pre class="bash"><code>tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/gq-guo/bitgit/releases/latest); tag=${tag##*/}
+target=aarch64-apple-darwin                          # yours, from the table above
+curl -fsSLO "https://github.com/gq-guo/bitgit/releases/download/$tag/bitgit-$tag-$target.tar.gz"
+curl -fsSLO "https://github.com/gq-guo/bitgit/releases/download/$tag/SHA256SUMS"
+shasum -a 256 -c --ignore-missing SHA256SUMS         # or: sha256sum -c --ignore-missing SHA256SUMS
+tar -xzf "bitgit-$tag-$target.tar.gz"
+mkdir -p ~/.local/bin &amp;&amp; install -m 755 "bitgit-$tag-$target/bitgit" ~/.local/bin/   # any directory on PATH</code></pre></div>
+<p>The package also holds <code>LICENSE</code>, both READMEs and the agent skill in <code>skills/</code>. A package downloaded with a browser on macOS is quarantined; run <code>xattr -d com.apple.quarantine bitgit</code> before the first start.</p>
+
+<h3 id="install-cargo">cargo</h3>
+<p>Rust 1.89 or newer. <code>tag</code> is the release tag from the first line of the previous block:</p>
+<div class="code"><pre class="bash"><code>cargo install --locked --git https://github.com/gq-guo/bitgit --tag "$tag"</code></pre></div>
+
+<h3 id="install-source">From source</h3>
+<div class="code"><pre class="bash"><code>git clone https://github.com/gq-guo/bitgit &amp;&amp; cd bitgit
+cargo install --locked --path .</code></pre></div>
+
+<h3 id="requirements">Requirements</h3>
+<ul>
+  <li>git 2.36 or newer.</li>
+  <li><code>BITGIT_HOME</code> (default <code>~/.bitgit</code>) and your project directory on the <strong>same volume</strong>.</li>
+  <li>A filesystem with copy-on-write: APFS on macOS, or a Linux filesystem with reflink (tested on btrfs). Without it (ext4, for example) bitgit still works, but every task gets its own copy of the working tree files <code>setup</code> commands are not run, and <code>doctor</code> reports <code>warn</code>.</li>
+  <li><code>gh</code>, logged in, only for <code>done --pr</code>.</li>
+</ul>
+<p>Run <code>bitgit doctor</code> once after installing; it checks each of these:</p>
+<div class="code"><pre class="console"><code>$ bitgit doctor
+ok    bitgit: bitgit 0.0.1 (1f83d19 2026-12-07) [/Users/x/src/bitgit]
+ok    git: git version 2.56.0
+ok    filesystem: copy-on-write supported [/Users/x/.bitgit/templates]
+ok    filesystem: hard links work [/Users/x/.bitgit]
+ok    volume: 1 registered project(s) on the volume of BITGIT_HOME
+ok    uploadpack: 5 template(s) and task clone(s) point to an existing bitgit
+ok    template-config: 3 template(s) configured
+ok    residue: no leftovers
+ok    gh: gh found [/usr/local/bin/gh]
+ok    update: 0.0.1 is the latest release (checked less than an hour ago)</code></pre></div>
+<p><code>bitgit --version</code> prints the version and the commit it was built from, such as <code>bitgit 0.0.1 (1f83d19 2026-12-07)</code>; <code>-dirty</code> is added when the build had uncommitted changes.</p>
+
+<h2 id="quick-start">Quick start <a class="anchor" href="#quick-start" aria-label="Link to this section">#</a></h2>
+
+<p>Say the project directory <code>~/work/shop</code> already holds two clones, <code>api</code> and <code>web</code>. bitgit calls that directory the <em>project</em>; a <em>task</em> is one piece of work, named after its ticket.</p>
+
+<ol class="steps">
+<li>
+<p><strong>Describe the project once.</strong> <code>init</code> looks at the clones one level down and writes <code>.bitgit.toml</code>. It does not touch the network.</p>
+<div class="code"><pre class="console"><code>$ cd ~/work/shop
+$ bitgit init
+wrote /Users/x/work/shop/.bitgit.toml
+  api  https://github.com/acme/api.git
+  web  https://github.com/acme/web.git</code></pre></div>
+</li>
+<li>
+<p><strong>Start a task.</strong> The first line is the task directory, then one line per repo: name, branch, starting commit, path.</p>
+<div class="code"><pre class="console"><code>$ bitgit run PROJ-70
+/Users/x/work/shop/.agents/PROJ-70
+  api  agent/PROJ-70  7a93866e09cb  /Users/x/work/shop/.agents/PROJ-70/api
+  web  agent/PROJ-70  011bf34ad23b  /Users/x/work/shop/.agents/PROJ-70/web</code></pre></div>
+<p>Running it again is safe. For a task that already exists it resumes, prints <code>bitgit: resuming task PROJ-70</code> on stderr, and shows the same directory; uncommitted work in it is untouched.</p>
+</li>
+<li>
+<p><strong>Work as usual.</strong> Each repo in the task is an ordinary clone on its own branch.</p>
+<div class="code"><pre class="console"><code>$ cd .agents/PROJ-70/api
+$ git commit -qam "fix: retry limit"</code></pre></div>
+</li>
+<li>
+<p><strong>Finish.</strong> Back in the project directory, <code>done --pr</code> pushes, opens a pull request for each repo that has commits, and deletes the task directory.</p>
+<div class="code"><pre class="console"><code>$ cd ~/work/shop
+$ bitgit done PROJ-70 --pr
+pull requests:
+  api  created  https://github.com/acme/api/pull/1
+  web  skipped  (no commits ahead of base)
+deleted /Users/x/work/shop/.agents/PROJ-70
+manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-70-20261207T102238.json</code></pre></div>
+<p>Use <code>--push</code> to push without opening pull requests. If you already pushed yourself, a plain <code>bitgit done PROJ-70</code> checks and deletes.</p>
+</li>
+</ol>
+
+<p>Forgot to push? <code>done</code> does not delete anything that would be lost. It says why on the first line and what to run next on the <code>hint:</code> line:</p>
+<div class="code"><pre class="console"><code>$ bitgit done PROJ-70
+bitgit: task PROJ-70: api would lose work; nothing deleted
+hint: bitgit done PROJ-70 --push (or --pr to open a pull request)
+/Users/x/work/shop/.agents/PROJ-70/api:
+  unpushed commits (1):
+    agent/PROJ-70:
+      5fe7e0cb49d5 fix: retry limit</code></pre></div>
+
+<p>While <code>done</code> talks to the network it shows progress on stderr; stdout does not change. In a terminal this is one line that updates in place. Elsewhere (agents, pipes, CI) every step prints a start line and an end line:</p>
+<div class="code"><pre class="text"><code>bitgit: checking api: https://github.com/acme/api.git
+bitgit: checking api: https://github.com/acme/api.git: done in 0.0s
+bitgit: pushing api: agent/PROJ-70
+bitgit: pushing api: agent/PROJ-70: done in 0.1s
+bitgit: opening a pull request for api: agent/PROJ-70
+bitgit: opening a pull request for api: agent/PROJ-70: done in 0.0s</code></pre></div>
+
+<h2 id="tasks">Everyday tasks <a class="anchor" href="#tasks" aria-label="Link to this section">#</a></h2>
+
+<h3 id="some-repos">Only some repos <a class="anchor" href="#some-repos" aria-label="Link to this section">#</a></h3>
+<p>Without <code>--repo</code> a new task gets every repo in <code>.bitgit.toml</code>. Name the ones you need, and add more later; an added repo gets the task's branch name and base.</p>
+<div class="code"><pre class="console"><code>$ bitgit run PROJ-71 --repo api
+/Users/x/work/shop/.agents/PROJ-71
+  api  agent/PROJ-71  7a93866e09cb  /Users/x/work/shop/.agents/PROJ-71/api
+$ bitgit run PROJ-71 --repo web
+bitgit: resuming task PROJ-71
+/Users/x/work/shop/.agents/PROJ-71
+  web  agent/PROJ-71  011bf34ad23b  /Users/x/work/shop/.agents/PROJ-71/web</code></pre></div>
+
+<h3 id="branch-name">Your own branch name <a class="anchor" href="#branch-name" aria-label="Link to this section">#</a></h3>
+<p>The default branch is <code>agent/&lt;task&gt;</code> (the prefix is <code>branch_prefix</code> in <code>.bitgit.toml</code>). Pick another with <code>-b</code>:</p>
+<div class="code"><pre class="console"><code>$ bitgit run PROJ-72 -b feat/PROJ-72-retry --repo api
+/Users/x/work/shop/.agents/PROJ-72
+  api  feat/PROJ-72-retry  7a93866e09cb  /Users/x/work/shop/.agents/PROJ-72/api</code></pre></div>
+<p>The branch cannot be the repo's default branch or the task's base; <code>run</code> refuses those, because <code>done --push</code> would never push them.</p>
+
+<h3 id="other-base">Start from another base <a class="anchor" href="#other-base" aria-label="Link to this section">#</a></h3>
+<p>A task starts from the repo's <code>ref</code> in <code>.bitgit.toml</code>, or from the remote's default branch when there is none. <code>--ref</code> starts every repo of the task from another branch instead, and <code>done --pr</code> then opens pull requests into that branch.</p>
+<p>If a repo has no branch of that name, <code>run</code> stops and says so:</p>
+<div class="code"><pre class="console"><code>$ bitgit run PROJ-74 --ref testing
+bitgit: 1 of 2 repos failed (web: no branch testing for --ref testing)
+hint: add refs = { testing = "&lt;branch&gt;" } to [[repo]] web in .bitgit.toml
+web: no branch testing for --ref testing
+  hint: add refs = { testing = "&lt;branch&gt;" } to [[repo]] web in .bitgit.toml</code></pre></div>
+<p>When repos name the same base differently, give the repo an alias. Here <code>web</code> calls it <code>staging</code>:</p>
+<div class="code"><pre class="toml"><code>[[repo]]
+name = "web"
+url = "https://github.com/acme/web.git"
+refs = { testing = "staging" }</code></pre></div>
+<div class="code"><pre class="console"><code>$ bitgit run PROJ-74 --ref testing
+/Users/x/work/shop/.agents/PROJ-74
+  api  agent/PROJ-74  5d67f9e591c3  /Users/x/work/shop/.agents/PROJ-74/api
+  web  agent/PROJ-74  14179489d58a  /Users/x/work/shop/.agents/PROJ-74/web</code></pre></div>
+<p><code>api</code> starts from its <code>testing</code> branch, <code>web</code> from <code>staging</code>, and the pull request for <code>web</code> goes into <code>staging</code>.</p>
+
+<h3 id="existing-pr">Add commits to an open pull request <a class="anchor" href="#existing-pr" aria-label="Link to this section">#</a></h3>
+<p>Start a <strong>new</strong> task on the pull request's branch with <code>-b</code>, and leave out <code>--ref</code>. The task has picked up the branch only when stderr says <code>continuing origin/…</code>:</p>
+<div class="code"><pre class="console"><code>$ bitgit run PROJ-72-r2 -b feat/PROJ-72-retry --repo api
+bitgit: api: continuing origin/feat/PROJ-72-retry (010bea28a012)
+/Users/x/work/shop/.agents/PROJ-72-r2
+  api  feat/PROJ-72-retry  010bea28a012  /Users/x/work/shop/.agents/PROJ-72-r2/api
+$ git -C .agents/PROJ-72-r2/api commit -qam "fix: retry count"
+$ bitgit done PROJ-72-r2 --pr
+pull requests:
+  api  existing  https://github.com/acme/api/pull/7
+deleted /Users/x/work/shop/.agents/PROJ-72-r2
+manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-72-r2-20261207T102240.json</code></pre></div>
+<p><code>done --pr</code> looks up open pull requests by branch, whatever their base, and reports <code>existing</code> instead of opening a second one. If the branch has several open pull requests, each gets a line and all of them get the new commits.</p>
+<p>If the <code>continuing</code> line is missing, the local cache has not seen the branch yet (for example, it was pushed from another machine seconds ago). Remove the empty task with <code>bitgit done &lt;task&gt;</code> and run the same <code>run</code> again with <code>--fresh</code>.</p>
+
+<h3 id="give-up">Give up on a task <a class="anchor" href="#give-up" aria-label="Link to this section">#</a></h3>
+<p><code>--discard</code> lists what will be lost, then deletes the task anyway:</p>
+<div class="code"><pre class="console"><code>$ bitgit done PROJ-77 --discard
+discarding:
+/Users/x/work/shop/.agents/PROJ-77/api:
+  unpushed commits (1):
+    agent/PROJ-77:
+      5c7b41456b86 wip: try another parser
+  uncommitted files (1):
+    ?? notes.txt
+deleted /Users/x/work/shop/.agents/PROJ-77
+manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-77-20261207T102241.json</code></pre></div>
+
+<h3 id="parallel">Several tasks at once <a class="anchor" href="#parallel" aria-label="Link to this section">#</a></h3>
+<p>Tasks are independent clones, so any number can run side by side: one terminal, editor window or agent per task directory. <code>status</code> lists them with the shared stores and templates:</p>
+<div class="code"><pre class="console"><code>$ bitgit status
+/Users/x/work/shop
+  PROJ-71  active  /Users/x/work/shop/.agents/PROJ-71
+    api  ready  agent/PROJ-71  7a93866e09cb  https://github.com/acme/api.git
+    web  ready  agent/PROJ-71  011bf34ad23b  https://github.com/acme/web.git
+  PROJ-75  active  /Users/x/work/shop/.agents/PROJ-75
+    api  ready  agent/PROJ-75  7a93866e09cb  https://github.com/acme/api.git
+stores:
+  github.com-acme-api  fetched 2026-12-07T10:22:36+00:00  https://github.com/acme/api.git
+  github.com-acme-web  fetched 2026-12-07T10:22:36+00:00  https://github.com/acme/web.git
+templates:
+  github.com-acme-api  0m old
+  github.com-acme-web  0m old</code></pre></div>
+<p>When many tasks fetch at the same moment, the store makes one request to GitHub and serves them all.</p>
+<p>Scripts and agents can ask for JSON. <code>run</code>, <code>status</code>, <code>gc</code> and <code>doctor</code> accept <code>--json</code>; <code>done</code> accepts it together with <code>--pr</code>.</p>
+<div class="code"><pre class="console"><code>$ bitgit run PROJ-73 --repo api --json
+{
+  "task": "PROJ-73",
+  "cwd": "/Users/x/work/shop/.agents/PROJ-73",
+  "resumed": false,
+  "repos": [
+    {
+      "name": "api",
+      "path": "/Users/x/work/shop/.agents/PROJ-73/api",
+      "branch": "agent/PROJ-73",
+      "current_branch": "agent/PROJ-73",
+      "base_sha": "7a93866e09cbde04bfdc502c96050f6f922116e8"
+    }
+  ]
+}</code></pre></div>
+
+<h2 id="done">What <code>done</code> checks <a class="anchor" href="#done" aria-label="Link to this section">#</a></h2>
+
+<p><code>done</code> looks only at content, never at branch names. If anything would be lost, it stops, deletes nothing and exits with status 1.</p>
+
+<h3 id="done-blocks">What stops it <a class="anchor" href="#done-blocks" aria-label="Link to this section">#</a></h3>
+<ul>
+  <li>Uncommitted or untracked files.</li>
+  <li>Commits that are not on the remote, on any branch, tag or detached HEAD.</li>
+  <li>A non-empty stash.</li>
+  <li>A rebase, merge, cherry-pick or similar in progress.</li>
+  <li>An extra linked worktree.</li>
+</ul>
+<p>A task with several repos is all or nothing: if one repo does not pass, every repo is kept.</p>
+
+<h3 id="done-fixes">Each message and its fix <a class="anchor" href="#done-fixes" aria-label="Link to this section">#</a></h3>
+<p>Line 1 says why, the <code>hint:</code> line is the command to run next, and the rest lists what would be lost.</p>
+
+<div class="table-wrap"><table>
+  <thead><tr><th>What you see</th><th>What to do</th></tr></thead>
+  <tbody>
+    <tr><td class="wrap"><code>unpushed commits</code>, hint <code>bitgit done &lt;task&gt; --push (or --pr …)</code></td><td>Only commits are missing on the remote. Run again with <code>--pr</code> or <code>--push</code>.</td></tr>
+    <tr><td class="wrap"><code>uncommitted files</code> or <code>stashes</code>, hint mentions <code>--discard</code></td><td>Commit what you want to keep (pop the stash first), then <code>done --push</code>. Use <code>--discard</code> only to throw it away.</td></tr>
+    <tr><td class="wrap"><code>--push will not push main: it is this repo's default or base branch</code></td><td>Commits were made on the base branch. Run the hinted <code>git -C … branch -m main &lt;task&gt;-main</code>, then <code>done --push</code> again.</td></tr>
+    <tr><td class="wrap"><code>origin already has it and this clone never pushed it; move its commits</code></td><td>A branch with that name belongs to someone else. Rename yours as the hint says, then <code>done --push</code>.</td></tr>
+    <tr><td class="wrap"><code>origin already has it and this clone never pushed it; if it is yours to push</code></td><td>You checked out an existing remote branch and committed on it. If it really is yours to update, run the hinted <code>git -C … push origin &lt;branch&gt;</code>, then <code>bitgit done &lt;task&gt;</code>. Do not rename it: that opens a second pull request.</td></tr>
+    <tr><td class="wrap"><code>origin has commits on it this clone does not have</code></td><td>The branch you continued moved on the remote. Run the hinted <code>git -C … pull --rebase origin &lt;branch&gt;</code>, resolve conflicts, run <code>done</code> again. If the pull brings nothing, run <code>bitgit sync</code> and pull again.</td></tr>
+    <tr><td class="wrap"><code>cannot verify: push of … failed</code></td><td>git rejected the push, usually because someone pushed to the branch in the meantime. Pull with rebase, then run <code>done</code> again.</td></tr>
+    <tr><td class="wrap"><code>could not ask &lt;url&gt; whether it has them</code></td><td>Network or authentication problem. Check with <code>git ls-remote &lt;push url&gt;</code> and try again.</td></tr>
+    <tr><td class="wrap">a pull request line says <code>failed</code></td><td>Branches were pushed and the task is kept. Fix the <code>gh</code> error (for example <code>gh auth status</code>), then run <code>done --pr</code> again.</td></tr>
+  </tbody>
+</table></div>
+
+<p>Two of these in full. Commits made on the base branch:</p>
+<div class="code"><pre class="console"><code>$ bitgit done PROJ-75 --push
+bitgit: task PROJ-75: api would lose work; nothing deleted
+hint: git -C '/Users/x/work/shop/.agents/PROJ-75/api' branch -m main PROJ-75-main, then bitgit done PROJ-75 --push
+/Users/x/work/shop/.agents/PROJ-75/api:
+  unpushed commits (1):
+    main:
+      bdc4c12b76d2 fix: typo
+  --push will not push main: it is this repo's default or base branch; move its commits: git -C '/Users/x/work/shop/.agents/PROJ-75/api' branch -m main PROJ-75-main
+$ git -C .agents/PROJ-75/api branch -m main PROJ-75-main
+$ bitgit done PROJ-75 --push
+deleted /Users/x/work/shop/.agents/PROJ-75
+manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-75-20261207T102244.json</code></pre></div>
+<p>A continued branch that a reviewer pushed to in the meantime. The first pull comes from the local cache, which can be up to 30 seconds behind; <code>sync</code> refreshes it:</p>
+<div class="code"><pre class="console"><code>$ bitgit done PROJ-79 --push
+bitgit: task PROJ-79: api would lose work; nothing deleted
+hint: git -C '/Users/x/work/shop/.agents/PROJ-79/api' pull --rebase origin feat/PROJ-72-retry, then bitgit done PROJ-79 --push
+/Users/x/work/shop/.agents/PROJ-79/api:
+  unpushed commits (1):
+    feat/PROJ-72-retry:
+      c8a58f5bf7d5 fix: more
+  --push will not push feat/PROJ-72-retry: origin has commits on it this clone does not have; bring them in: git -C '/Users/x/work/shop/.agents/PROJ-79/api' pull --rebase origin feat/PROJ-72-retry
+$ bitgit sync
+api: store fetched, template refreshed
+web: store fetched, template refreshed
+$ git -C .agents/PROJ-79/api pull -q --rebase origin feat/PROJ-72-retry
+$ bitgit done PROJ-79 --push
+deleted /Users/x/work/shop/.agents/PROJ-79
+manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-79-20261207T102249.json</code></pre></div>
+
+<h3 id="push-rules">What <code>--push</code> never pushes <a class="anchor" href="#push-rules" aria-label="Link to this section">#</a></h3>
+<p><code>--push</code> (and <code>--pr</code>) push each branch with unpushed commits to the branch of the same name on <code>origin</code>. They never push:</p>
+<ul>
+  <li>The remote's default branch.</li>
+  <li>The task's base (<code>--ref</code>, or <code>ref</code> in <code>.bitgit.toml</code>).</li>
+  <li>Branches that a <code>refs</code> alias points to.</li>
+  <li>Branches that already exist on the remote but were not pushed from this clone. The exception is a branch picked up with <code>run -b</code>, which is pushed as long as it is a fast-forward.</li>
+  <li>Anything that is not a fast-forward.</li>
+</ul>
+<p>If even one branch cannot be pushed, or there is something a push cannot fix (uncommitted files, a stash), nothing is pushed. bitgit never force-pushes.</p>
+
+<h2 id="config">Configuration <a class="anchor" href="#config" aria-label="Link to this section">#</a></h2>
+
+<p><code>.bitgit.toml</code> lives in the project directory. <code>bitgit init</code> writes a first version; edit it by hand afterwards. A complete example:</p>
+<div class="code"><pre class="toml"><code>[project]
+name = "shop"
+
+[[repo]]
+name = "api"
+url = "git@github.com:acme/api.git"
+ref = "main"
+sparse = ["src"]
+setup = "pnpm install --frozen-lockfile"
+
+[[repo]]
+name = "web"
+url = "git@github.com:acme/web.git"
+refs = { testing = "staging" }
+
+[task]
+branch_prefix = "agent"
+
+[pr]
+title_prefix = { testing = "[WIP] " }</code></pre></div>
+
+<h3 id="config-fields"><code>.bitgit.toml</code> fields <a class="anchor" href="#config-fields" aria-label="Link to this section">#</a></h3>
+<div class="table-wrap"><table>
+  <thead><tr><th>Field</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>[project] name</code></td><td>Project name, used in archive file names.</td></tr>
+    <tr><td><code>[[repo]] name</code></td><td>Directory name of the repo inside each task directory; also what <code>--repo</code> takes.</td></tr>
+    <tr><td><code>[[repo]] url</code></td><td>Remote URL. Pushes and pull requests use it; the local store is keyed by it.</td></tr>
+    <tr><td><code>[[repo]] ref</code></td><td>Optional default base: a branch, <code>"sha:&lt;sha&gt;"</code> or <code>"tag:v2.3"</code>. Omitted: the remote's default branch.</td></tr>
+    <tr><td><code>[[repo]] refs</code></td><td>Optional aliases for <code>run --ref</code>: <code>{ testing = "staging" }</code> makes <code>--ref testing</code> use <code>staging</code> in this repo. Names not listed mean the branch of the same name.</td></tr>
+    <tr><td><code>[[repo]] sparse</code></td><td>Optional sparse checkout, cone mode, directories only. Files at the repo root are always present.</td></tr>
+    <tr><td><code>[[repo]] setup</code></td><td>Optional command run once in the template; every task clone starts with its result.</td></tr>
+    <tr><td><code>[task] branch_prefix</code></td><td>Default branch name is <code>&lt;branch_prefix&gt;/&lt;task&gt;</code>. Default <code>agent</code>.</td></tr>
+    <tr><td><code>[pr] title_prefix</code></td><td>Optional title prefix for new pull requests, per base. See below.</td></tr>
+  </tbody>
+</table></div>
+<p>Unknown fields are an error, so a typo does not go unnoticed.</p>
+
+<h3 id="title-prefix">Pull request title prefix <a class="anchor" href="#title-prefix" aria-label="Link to this section">#</a></h3>
+<p><code>[pr] title_prefix</code> puts a fixed prefix on the title of new pull requests into a given base. A key matches the task's <code>--ref</code> name, or the base branch of the pull request (the default branch when no <code>--ref</code> was given). The value goes in front of the title that <code>gh pr create --fill</code> works out, and is not added twice. With the example above, <code>done --pr</code> for a task started with <code>--ref testing</code> calls:</p>
+<div class="code"><pre class="text"><code>gh pr create --repo acme/web --head agent/PROJ-74 --base staging --title [WIP] feat: banner --fill</code></pre></div>
+<p>The body still comes from <code>--fill</code>, and titles of existing pull requests are not changed.</p>
+
+<h3 id="setup"><code>setup</code> and <code>sparse</code> <a class="anchor" href="#setup" aria-label="Link to this section">#</a></h3>
+<p><code>setup</code> runs inside the repo's template, once, and again whenever the template is rebuilt. Every task clone is a copy of the template, so it starts with the installed dependencies at no cost. Two rules:</p>
+<ul>
+  <li>Only output that does not depend on its path belongs in <code>setup</code>, such as <code>node_modules</code>. Directories that record absolute paths, like a Python <code>.venv</code>, break when copied; install those inside the task clone.</li>
+  <li>The output must be ignored by the repo's <code>.gitignore</code>. Otherwise <code>done</code> sees it as uncommitted files and refuses.</li>
+  <li><code>setup</code> needs a filesystem with copy-on-write. Without it there is no template, task clones are plain <code>clone --local</code> copies, and <code>setup</code> does not run: install dependencies inside each task clone.</li>
+</ul>
+<p><code>sparse</code> limits the checkout to some directories. With <code>sparse = ["src"]</code> and the <code>setup</code> above, a task clone of <code>api</code> holds only the root files, <code>src</code> and the installed <code>node_modules</code>:</p>
+<div class="code"><pre class="console"><code>$ bitgit run PROJ-91 --repo api
+/Users/x/work/shop/.agents/PROJ-91
+  api  agent/PROJ-91  7a93866e09cb  /Users/x/work/shop/.agents/PROJ-91/api
+$ ls -1A .agents/PROJ-91/api
+.git
+.gitignore
+README.md
+node_modules
+src</code></pre></div>
+<p>With copy-on-write, working tree files take no extra space anyway, so <code>sparse</code> mainly helps very large working trees and filesystems without copy-on-write. Do not use it in repos whose tests need the whole tree.</p>
+
+<h3 id="global-config">Global settings <a class="anchor" href="#global-config" aria-label="Link to this section">#</a></h3>
+<p>Machine-wide settings live in <code>~/.bitgit/config.toml</code> (inside <code>BITGIT_HOME</code>). The file is optional; these are the defaults:</p>
+<div class="code"><pre class="toml"><code>[freshness]
+ttl = "30s"        # how long a store fetch counts as fresh
+
+[template]
+max_age = "24h"    # run refreshes a template older than this
+
+[update]
+check = true       # daily check for a new release</code></pre></div>
+<p>Durations take a unit: <code>s</code>, <code>m</code>, <code>h</code> or <code>d</code>.</p>
+<div class="table-wrap"><table>
+  <thead><tr><th>Environment variable</th><th>Effect</th></tr></thead>
+  <tbody>
+    <tr><td><code>BITGIT_HOME</code></td><td>Where stores, templates, archives and logs live. Default <code>~/.bitgit</code>. Must be on the same volume as your projects.</td></tr>
+    <tr><td><code>BITGIT_NO_UPDATE_CHECK=1</code></td><td>Turns off the update check and its notice.</td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="maintenance">Maintenance <a class="anchor" href="#maintenance" aria-label="Link to this section">#</a></h2>
+
+<div class="table-wrap"><table>
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>bitgit status [&lt;task&gt;]</code></td><td>Lists tasks, stores and templates.</td></tr>
+    <tr><td><code>bitgit status --metrics</code></td><td>Adds disk use, task start times, fetch counts and how often <code>done</code> was blocked.</td></tr>
+    <tr><td><code>bitgit sync [&lt;project&gt;]</code></td><td>Refreshes every store and template of the project now.</td></tr>
+    <tr><td><code>bitgit gc</code></td><td>Incremental repacks, template rebuilds, cleanup of directories left behind by interrupted commands.</td></tr>
+    <tr><td><code>bitgit doctor [--fix]</code></td><td>Checks the environment. <code>--fix</code> repairs paths and template settings that broke when the bitgit binary moved.</td></tr>
+    <tr><td><code>bitgit upgrade [--check]</code></td><td>Looks up the latest release and upgrades the way bitgit was installed.</td></tr>
+  </tbody>
+</table></div>
+
+<div class="code"><pre class="console"><code>$ bitgit sync
+api: store fetched, template refreshed
+web: store fetched, template refreshed
+$ bitgit gc
+github.com-acme-api: packs 0 -&gt; 1 (0 -&gt; 3106 bytes), 1 template(s) rebuilt
+github.com-acme-web: packs 0 -&gt; 1 (0 -&gt; 896 bytes), 1 template(s) rebuilt
+skipped /Users/x/.bitgit/templates/github.com-acme-api: template not rebuilt: no registered project uses it
+skipped /Users/x/.bitgit/templates/.trash-V3THOLe1q51O: being deleted in the background</code></pre></div>
+<p><code>skipped</code> lines are informational. Here one template was made before <code>sparse</code> was added to <code>api</code> and no project uses it any more, and another directory is still being deleted in the background by an earlier command.</p>
+<p><code>sync</code> takes the project directory as an argument, so it can keep stores warm from cron or launchd, for example every 15 minutes:</p>
+<div class="code"><pre class="text"><code>*/15 * * * * /opt/homebrew/bin/bitgit sync /Users/x/work/shop</code></pre></div>
+<p>An excerpt of <code>status --metrics</code> for one repo:</p>
+<div class="code"><pre class="text"><code>  github.com-acme-api
+    disk (apparent): store 36.1 KiB, templates 64.9 KiB, task clones 31.4 KiB in 1
+    task starts: 12 (cow 12, fallback 0), p50 143ms, p95 328ms
+    remote fetches: 4 (0 failed), ~2.2 KiB transferred; per task start: 0.33 fetches, ~190 B
+    transparent fetches: 2, 2 within TTL (100%)
+    done blocked: 9</code></pre></div>
+
+<h3 id="updates">Updates <a class="anchor" href="#updates" aria-label="Link to this section">#</a></h3>
+<p>At most once a day bitgit lists the <code>v*</code> tags of the public repository with <code>git ls-remote --tags</code>, in a background process that does not slow the command down. It sends nothing else, and a failed check waits for the next day. When a newer version exists, <code>run</code> and <code>done</code> add one line on stderr (at most once a day per version; stdout and <code>--json</code> do not change):</p>
+<div class="code"><pre class="text"><code>bitgit: 0.0.2 is available (you have 0.0.1); run: bitgit upgrade</code></pre></div>
+<p>The <code>update</code> line of <code>doctor</code> always shows the current state:</p>
+<div class="code"><pre class="text"><code>warn  update: 0.0.2 is available (you have 0.0.1)
+      hint: bitgit upgrade</code></pre></div>
+<p><code>bitgit upgrade --check</code> only reports; <code>bitgit upgrade</code> prints the command and runs it:</p>
+<div class="code"><pre class="console"><code>$ bitgit upgrade --check
+current  0.0.1 (1f83d19 2026-12-07)
+latest   0.0.2
+install  source checkout /Users/x/src/bitgit (at 1f83d196d0a0, built from 1f83d19)
+upgrade  cargo install --locked --path /Users/x/src/bitgit</code></pre></div>
+<div class="table-wrap"><table>
+  <thead><tr><th>Installed with</th><th><code>bitgit upgrade</code> runs</th></tr></thead>
+  <tbody>
+    <tr><td>Homebrew</td><td><code>brew upgrade bitgit</code></td></tr>
+    <tr><td><code>cargo install --git</code></td><td><code>cargo install --locked --git https://github.com/gq-guo/bitgit.git --tag &lt;new tag&gt;</code></td></tr>
+    <tr><td>A source checkout</td><td><code>cargo install --locked --path &lt;checkout&gt;</code>. If the checkout has no new commits, it stops and tells you to <code>git pull</code> first.</td></tr>
+    <tr><td>A prebuilt package installed by hand</td><td>Nothing. It reports the new version; download its package the same way as before.</td></tr>
+  </tbody>
+</table></div>
+<p>After upgrading it runs <code>bitgit doctor --fix</code> once, so the bitgit path recorded in existing task clones keeps working.</p>
+<p>To turn the check and the notice off (<code>bitgit upgrade</code> still works by hand), set <code>BITGIT_NO_UPDATE_CHECK=1</code>, or put this in <code>~/.bitgit/config.toml</code>:</p>
+<div class="code"><pre class="toml"><code>[update]
+check = false</code></pre></div>
+
+<h3 id="errors">Common errors <a class="anchor" href="#errors" aria-label="Link to this section">#</a></h3>
+<p>Every bitgit error gives the reason on line 1 and a command to try on the <code>hint:</code> line. When something looks wrong in general, run <code>bitgit doctor</code> first and follow its <code>FAIL</code> and <code>warn</code> lines.</p>
+<div class="table-wrap"><table>
+  <thead><tr><th>Message</th><th>Cause and fix</th></tr></thead>
+  <tbody>
+    <tr><td class="wrap"><code>no .bitgit.toml in /Users/x or any parent directory</code></td><td>You are outside a project. <code>cd</code> into it, or run <code>bitgit init</code> there once.</td></tr>
+    <tr><td class="wrap"><code>no repo named "docs" in .bitgit.toml (repos: api, web)</code></td><td>A typo in <code>--repo</code>, or the repo is not in <code>.bitgit.toml</code> yet.</td></tr>
+    <tr><td class="wrap"><code>invalid task id "PROJ 90": only ASCII letters, digits, '-', '_' and '.' are allowed</code></td><td>Use a ticket id or a short slug.</td></tr>
+    <tr><td class="wrap"><code>-b main is this repo's default or base branch; done --push never pushes it</code></td><td>Pick another branch name.</td></tr>
+    <tr><td class="wrap"><code>no branch testing for --ref testing</code></td><td>Add a <code>refs</code> alias for that repo (<a href="#other-base">see above</a>), or leave the repo out with <code>--repo</code>.</td></tr>
+    <tr><td class="wrap">project and <code>BITGIT_HOME</code> on different volumes</td><td><code>run</code> stops; follow the hint, <code>export BITGIT_HOME=&lt;volume of the project&gt;/.bitgit</code>. Projects on external disks, container mounts, NFS or tmpfs run into this.</td></tr>
+    <tr><td class="wrap"><code>git fetch</code> does not show a commit pushed seconds ago</td><td>The local store stays fresh for 30 seconds. Run <code>bitgit sync</code>, then <code>git fetch</code>.</td></tr>
+    <tr><td class="wrap"><code>doctor</code> reports broken uploadpack paths</td><td>The bitgit binary moved. Run <code>bitgit doctor --fix</code>.</td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="agents">Use with AI agents <a class="anchor" href="#agents" aria-label="Link to this section">#</a></h2>
+
+<p>bitgit ships with an agent skill: <code>skills/bitgit/SKILL.md</code>, a short set of instructions in the format Claude Code reads. With it installed, an agent working in any project that has a <code>.bitgit.toml</code> starts each task with <code>bitgit run</code> instead of <code>git worktree add</code> or a new clone, and finishes with <code>bitgit done</code>.</p>
+<p>Install it by linking the skill into Claude Code's skills directory. A Homebrew install keeps it in <code>$(brew --prefix)/share/bitgit/skills/bitgit</code>; prebuilt packages and the source tree have it in <code>skills/bitgit</code>:</p>
+<div class="code"><pre class="bash"><code>mkdir -p ~/.claude/skills
+ln -sfn "$(brew --prefix)/share/bitgit/skills/bitgit" ~/.claude/skills/bitgit   # Homebrew
+ln -sfn "$PWD/skills/bitgit" ~/.claude/skills/bitgit                          # inside a package or source checkout</code></pre></div>
+<p>Other agents can be given the same file as instructions. What the skill tells an agent to do:</p>
+<ul>
+  <li>Use bitgit only when a <code>.bitgit.toml</code> is found from the current directory upwards, and never run <code>bitgit init</code> without the user's agreement.</li>
+  <li>Start with <code>bitgit run &lt;task&gt; --json</code> and work only in the <code>path</code> of each repo it returns, never in the user's own clones at the project root.</li>
+  <li>Name the task after the ticket, list only the repos it touches, use <code>-b</code> for a requested branch name and <code>--ref</code> only when asked for another base.</li>
+  <li>To update an open pull request, start a new task with <code>-b &lt;its branch&gt;</code> and check for the <code>continuing</code> line.</li>
+  <li>Finish with <code>done --pr</code> or <code>done --push</code>, following the user's rules about confirming before pushing. When <code>done</code> refuses, act on the <code>hint:</code> line.</li>
+  <li>Never use <code>--discard</code> unless the user says to throw the work away, never force-push, never delete a task directory by hand, never edit <code>.bitgit.toml</code> unasked, and never run <code>bitgit upgrade</code> on its own.</li>
+</ul>
+<div class="note"><p><strong>Tip.</strong> Pull request bodies come only from the commit messages (<code>gh pr create --fill</code>). If your project needs a template or a sign-off line, tell the agent to add it after <code>done --pr</code> with <code>gh pr edit &lt;url&gt; --body …</code>, using the URL <code>done</code> printed.</p></div>
+<p>With <code>--pr --json</code>, <code>done</code> reports the result in a form an agent can read:</p>
+<div class="code"><pre class="console"><code>$ bitgit done PROJ-93 --pr --json
+{
+  "task": "PROJ-93",
+  "deleted": true,
+  "archived": "/Users/x/.bitgit/archive/shop-c54024b3-PROJ-93-20261207T102307.json",
+  "repos": [
+    {
+      "name": "api",
+      "pr_url": "https://github.com/acme/api/pull/1",
+      "pr_state": "created"
+    }
+  ]
+}</code></pre></div>
+
+<h2 id="how">How it works <a class="anchor" href="#how" aria-label="Link to this section">#</a></h2>
+
+<figure>
+  <div class="diagram"><img src="architecture.svg" alt="bitgit architecture: the CLI reads .bitgit.toml, keeps one Store per repo that alone fetches from GitHub, a hot template cloned from the Store, and copy-on-write task clones whose git fetch goes through bitgit upload-pack to the Store while git push goes straight to GitHub." width="820" height="676" loading="lazy"></div>
+  <figcaption>Stores and templates live in <code>BITGIT_HOME</code>; task clones live in the project directory.</figcaption>
+</figure>
+<ul>
+  <li><strong>Store.</strong> Each repo has one bare repository on the machine, under <code>~/.bitgit/stores/</code>. It is the only thing that fetches from GitHub, it fetches only branches and tags, and a lock lets one process write at a time.</li>
+  <li><strong>Template.</strong> Each repo has a checked-out clone of its store, made with hard links, where <code>setup</code> runs once.</li>
+  <li><strong>Task clone.</strong> <code>bitgit run</code> copies the template with copy-on-write, so only files changed afterwards take new space. Without copy-on-write it falls back to <code>git clone --local</code>, and objects are still shared through hard links.</li>
+  <li><strong>Fetch.</strong> A task clone's <code>origin</code> fetches from the store through <code>bitgit upload-pack</code>, which first lets the store fetch from GitHub if its 30-second freshness has run out. Many tasks fetching at once cause one network request.</li>
+  <li><strong>Push.</strong> <code>git push</code> uses the push URL and goes straight to GitHub; <code>gh</code> recognizes the repo by the same URL.</li>
+  <li><strong>Done.</strong> <code>bitgit done</code> checks every repo, pushes and opens pull requests as asked, records the pushed branches in the store, then renames the task directory and deletes it in the background, so the command returns at once.</li>
+</ul>
+
+<h2 id="limits">Known limitations <a class="anchor" href="#limits" aria-label="Link to this section">#</a></h2>
+<ul>
+  <li><code>gh pr checkout &lt;n&gt;</code> cannot fetch pull requests from forks, because the store does not fetch <code>refs/pull/*</code>. Pull requests from branches of the same repo work. For a fork's pull request:
+<div class="code"><pre class="bash"><code>url=$(git remote get-url --push origin)
+git fetch "$url" refs/pull/&lt;n&gt;/head:pr-&lt;n&gt;
+git config branch.pr-&lt;n&gt;.remote "$url"
+git config branch.pr-&lt;n&gt;.merge refs/pull/&lt;n&gt;/head
+git switch pr-&lt;n&gt;</code></pre></div></li>
+  <li>Task clones come without dependency environments (<code>.venv</code>, <code>node_modules</code>, build output) unless <code>setup</code> provides them. Install them the repo's usual way.</li>
+  <li><code>git remote get-url origin</code> returns the local store path; the GitHub URL is <code>git remote get-url --push origin</code>. Do not add remotes named <code>upstream</code> or <code>github</code>: they make <code>gh pr create --fill</code> and <code>done --pr</code> fail.</li>
+  <li><code>git fetch</code> can lag by up to 30 seconds. <code>run --fresh</code> applies only to new tasks or newly added repos; to refresh a task that exists, use <code>bitgit sync</code>.</li>
+  <li><code>--pr</code> supports github.com only, not GitHub Enterprise. It sets no draft, reviewers or labels; title and body come from the commits.</li>
+  <li>macOS and Linux only.</li>
+</ul>
+
+<footer>
+  <p>bitgit is open source under the <a href="https://github.com/gq-guo/bitgit/blob/main/LICENSE">MIT license</a>. Source, issues and releases: <a href="https://github.com/gq-guo/bitgit">github.com/gq-guo/bitgit</a>.</p>
+</footer>
+</main>
+</div>
+</body>
+</html>

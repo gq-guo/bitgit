@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <title>bitgit</title>
+  <rect x="3.5" y="0" width="28.5" height="28.5" rx="6.5" fill="#5fb3a9"/>
+  <rect x="0" y="3.5" width="28.5" height="28.5" rx="6.5" fill="#0f766e"/>
+  <rect x="7" y="8" width="4.4" height="19" rx="2.2" fill="#fff"/>
+  <rect x="9.2" y="15" width="12.1" height="9.8" rx="4" fill="none" stroke="#fff" stroke-width="4.4"/>
+</svg>

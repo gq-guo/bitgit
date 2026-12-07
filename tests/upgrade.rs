@@ -385,7 +385,9 @@ fn records_the_link_it_was_started_by() {
     assert!(out.status.success(), "{}", stderr(&out));
     let clone = f.proj.join(".agents/t1/api");
     assert_eq!(uploadpack(&clone), quoted(&link));
-    assert_eq!(uploadpack(&f.env.template(&f.remote)), quoted(&link));
+    if f.env.cow() {
+        assert_eq!(uploadpack(&f.env.template(&f.remote)), quoted(&link));
+    }
     // Started by name from PATH.
     let out = f
         .cmd_with("bitgit", &["run", "t2"])
@@ -505,7 +507,9 @@ fn homebrew_upgrade_runs_brew_then_repairs_git_config() {
         quoted(&link),
         "repaired by doctor --fix"
     );
-    assert_eq!(uploadpack(&f.env.template(&f.remote)), quoted(&link));
+    if f.env.cow() {
+        assert_eq!(uploadpack(&f.env.template(&f.remote)), quoted(&link));
+    }
     f.remote.commit("new", "new");
     git(&clone, &["fetch", "--quiet", "origin"]);
 }

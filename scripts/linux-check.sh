@@ -6,8 +6,8 @@
 # The repo is mounted read-only; build output and the cargo registry live in
 # the Docker volume `bitgit-linux-cache` (never in the macOS `target/`).
 # Tests run as an unprivileged user (root would bypass the permission checks
-# some tests rely on), twice on the volume and once more for the clone tests
-# on a tmpfs, which cannot reflink, so the hard-link fallback is exercised.
+# some tests rely on), twice on the volume and once more, all of them, on a
+# tmpfs, which cannot reflink: no templates, the `clone --local` fallback.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 image=${1:-rust:1.99}
@@ -35,8 +35,8 @@ for round in 1 2; do
   echo "== cargo test, round $round (TMPDIR on $(stat -f -c %T /cache/tmp))"
   as_tester env TMPDIR=/cache/tmp cargo test --locked
 done
-echo "== clone tests on tmpfs (no reflink: hard-link fallback)"
-as_tester env TMPDIR=/tm cargo test --locked --no-fail-fast --lib --test taskclone --test e2e \
-  -- --nocapture 2>&1 | grep -E "^test result|skipping|FAILED|panicked" || true
-as_tester env TMPDIR=/tm cargo test --locked --lib --test taskclone --test e2e -q
+echo "== cargo test on tmpfs (no reflink: no templates, clone --local fallback)"
+as_tester env TMPDIR=/tm cargo test --locked --no-fail-fast -- --nocapture 2>&1 \
+  | grep -E "^test result|skipping|FAILED|panicked" || true
+as_tester env TMPDIR=/tm cargo test --locked -q
 '

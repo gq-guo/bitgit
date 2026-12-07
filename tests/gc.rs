@@ -9,7 +9,7 @@ use std::process::Stdio;
 use std::time::{Duration, SystemTime};
 
 use bitgit::config::projects;
-use bitgit::gitx::testutil::{TestRemote, git};
+use bitgit::gitx::testutil::{TestDir, TestRemote, git};
 use bitgit::manifest::{Task, TaskId};
 use support::{Env, commit_files, fsck, paths_in, project, stderr, wait_for, wait_until};
 
@@ -54,10 +54,13 @@ fn repack_keeps_task_clones_intact_and_rebuilds_templates() {
     let after = repo["packs_after"]["count"].as_u64().unwrap();
     assert!(before >= 2 && after >= 1 && after < before, "{v}");
     assert_eq!(repo["full_repack_suggested"], false);
-    assert_eq!(
-        paths_in(&repo["templates_rebuilt"]),
-        [env.template(&remote)]
-    );
+    let cow = env.cow();
+    let templates = if cow {
+        vec![env.template(&remote)]
+    } else {
+        vec![]
+    };
+    assert_eq!(paths_in(&repo["templates_rebuilt"]), templates);
 
     // Old packs are gone from the Store, the clones keep their hard links.
     fsck(&first);
@@ -66,12 +69,14 @@ fn repack_keeps_task_clones_intact_and_rebuilds_templates() {
     assert_eq!(git(&first, &["rev-parse", "origin/main"]), tip);
 
     // The rebuilt template's packs are hard links of the Store's again.
-    let store = pack_inodes(&env.store(&remote));
-    let tpl = pack_inodes(&env.template(&remote).join(".git"));
-    assert!(
-        !tpl.is_empty() && tpl.is_subset(&store),
-        "{tpl:?} vs {store:?}"
-    );
+    if cow {
+        let store = pack_inodes(&env.store(&remote));
+        let tpl = pack_inodes(&env.template(&remote).join(".git"));
+        assert!(
+            !tpl.is_empty() && tpl.is_subset(&store),
+            "{tpl:?} vs {store:?}"
+        );
+    }
     assert!(
         env.store(&remote)
             .join("objects/info/commit-graph")
@@ -83,8 +88,9 @@ fn repack_keeps_task_clones_intact_and_rebuilds_templates() {
     assert_eq!(git(&third, &["rev-parse", "HEAD"]), tip);
 
     let human = env.ok(&proj, &["gc"]);
+    let rebuilt = format!("{} template(s) rebuilt", templates.len());
     assert!(
-        human.contains("packs") && human.contains("1 template(s) rebuilt"),
+        human.contains("packs") && human.contains(&rebuilt),
         "{human}"
     );
     assert!(!human.contains("full repack"), "{human}");
@@ -235,8 +241,19 @@ fn concurrent_run_and_gc_do_not_break_each_other() {
     );
     let first = env.run(&proj, "T-0"); // builds the template with the hook
 
-    let child = env
-        .cmd(&proj, &["run", "--task", "T-1", "--json"])
+    let mut cmd = env.cmd(&proj, &["run", "--task", "T-1", "--json"]);
+    // Without copy-on-write there is no template and `setup` is not run in
+    // the `clone --local` fallback: plant the same hook through git's own
+    // template directory instead.
+    let hooks = TestDir::new();
+    if !env.cow() {
+        let hook = hooks.path().join("hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        cmd.env("GIT_TEMPLATE_DIR", hooks.path());
+    }
+    let child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -253,8 +270,10 @@ fn concurrent_run_and_gc_do_not_break_each_other() {
         paths_in(&v["skipped"]).contains(&tmp),
         "run finished before gc looked: {v}"
     );
-    let tpl = env.template_named(&remote, "").unwrap();
-    assert_eq!(paths_in(&v["repos"][0]["templates_rebuilt"]), [tpl]);
+    // A template only on copy-on-write volumes; gc rebuilds it under the run.
+    let templates: Vec<PathBuf> = env.template_named(&remote, "").into_iter().collect();
+    assert_eq!(templates.len(), usize::from(env.cow()), "{v}");
+    assert_eq!(paths_in(&v["repos"][0]["templates_rebuilt"]), templates);
 
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "run failed:\n{}", stderr(&out));
@@ -274,6 +293,10 @@ fn template_being_built_is_left_alone() {
         &[("api", &remote.url())],
         Some("sleep 5"),
     );
+    if !env.cow() {
+        eprintln!("skipping: volume does not support copy-on-write (no template)");
+        return;
+    }
     let child = env
         .cmd(&proj, &["run", "--task", "T-1", "--json"])
         .stdout(Stdio::piped())
@@ -317,7 +340,12 @@ fn one_failing_repo_does_not_stop_the_others() {
     let ok = find(support::id(&good).as_str());
     assert!(ok["error"].is_null(), "{v}");
     assert!(ok["packs_after"]["count"].as_u64().unwrap() >= 1, "{v}");
-    assert_eq!(paths_in(&ok["templates_rebuilt"]), [env.template(&good)]);
+    let templates = if env.cow() {
+        vec![env.template(&good)]
+    } else {
+        vec![]
+    };
+    assert_eq!(paths_in(&ok["templates_rebuilt"]), templates);
     assert!(v["failures"].as_array().unwrap().len() == 1, "{v}");
 }
 
