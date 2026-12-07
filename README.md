@@ -11,9 +11,16 @@ Every repo in a task directory is a normal clone, so `git` and `gh` work as usua
 
 ## Install
 
-Pick any of the three. macOS and Linux only.
+Pick any of the four. macOS and Linux only. Prebuilt packages (used by Homebrew too) exist for:
 
-Homebrew (the tap is [`gq-guo/homebrew-tap`](https://github.com/gq-guo/homebrew-tap)):
+| Platform | Target |
+| --- | --- |
+| macOS 11 or newer, Apple silicon | `aarch64-apple-darwin` |
+| macOS 10.12 or newer, Intel | `x86_64-apple-darwin` |
+| Linux arm64, glibc 2.35 or newer (e.g. Ubuntu 22.04, Debian 12) | `aarch64-unknown-linux-gnu` |
+| Linux x86_64, glibc 2.35 or newer | `x86_64-unknown-linux-gnu` |
+
+Homebrew (the tap is [`gq-guo/homebrew-tap`](https://github.com/gq-guo/homebrew-tap)) installs the prebuilt binary; it does not need Rust:
 
 ```bash
 brew install gq-guo/tap/bitgit
@@ -21,10 +28,24 @@ brew install gq-guo/tap/bitgit
 
 If Homebrew says `Refusing to load formula ... from untrusted tap`, run `brew trust gq-guo/tap` and install again.
 
-cargo (Rust 1.89 or newer):
+Prebuilt package from [Releases](https://github.com/gq-guo/bitgit/releases), checked against `SHA256SUMS`:
 
 ```bash
-cargo install --locked --git https://github.com/gq-guo/bitgit --tag v0.0.1
+tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/gq-guo/bitgit/releases/latest); tag=${tag##*/}
+target=aarch64-apple-darwin                          # yours, from the table above
+curl -fsSLO "https://github.com/gq-guo/bitgit/releases/download/$tag/bitgit-$tag-$target.tar.gz"
+curl -fsSLO "https://github.com/gq-guo/bitgit/releases/download/$tag/SHA256SUMS"
+shasum -a 256 -c --ignore-missing SHA256SUMS         # or: sha256sum -c --ignore-missing SHA256SUMS
+tar -xzf "bitgit-$tag-$target.tar.gz"
+mkdir -p ~/.local/bin && install -m 755 "bitgit-$tag-$target/bitgit" ~/.local/bin/   # any directory on PATH
+```
+
+The package also holds `LICENSE`, both READMEs and `skills/`. A package downloaded with a browser on macOS is quarantined; run `xattr -d com.apple.quarantine bitgit` before the first start.
+
+cargo (Rust 1.89 or newer), using `tag` from the first line above:
+
+```bash
+cargo install --locked --git https://github.com/gq-guo/bitgit --tag "$tag"
 ```
 
 From source:
@@ -34,7 +55,7 @@ git clone https://github.com/gq-guo/bitgit && cd bitgit
 cargo install --locked --path .
 ```
 
-`bitgit --version` shows the installed version and commit, e.g. `bitgit 0.0.1 (v0.0.1)` (Homebrew) or `bitgit 0.0.1 (abc1234 2026-01-01)` (built from a git checkout; `-dirty` is added when it had uncommitted changes).
+`bitgit --version` shows the installed version and the commit it was built from, e.g. `bitgit 0.0.1 (abc1234 2026-01-01)`; `-dirty` is added when the checkout had uncommitted changes.
 
 For Claude Code: link `skills/bitgit` to `~/.claude/skills/bitgit`, and agents will use bitgit to create tasks in any project that has a `.bitgit.toml`. A Homebrew install keeps it in `$(brew --prefix)/share/bitgit/skills/bitgit`:
 
@@ -285,14 +306,14 @@ The `update` line of `bitgit doctor` always shows the current state.
 
 ```console
 $ bitgit upgrade --check          # check now, report only
-current  0.0.1 (v0.0.1)
+current  0.0.1 (abc1234 2026-01-01)
 latest   0.0.2
 install  Homebrew (/opt/homebrew/Cellar/bitgit/0.0.1/bin/bitgit)
 upgrade  brew upgrade bitgit
 $ bitgit upgrade                  # upgrade the way it was installed: brew upgrade or cargo install
 ```
 
-`upgrade` prints the command before running it. For an install from a source checkout with no new commits, it only tells you to `git pull` first. After upgrading it runs `bitgit doctor --fix` once, so that the bitgit path recorded in existing task clones keeps working.
+`upgrade` prints the command before running it. For an install from a source checkout with no new commits, it only tells you to `git pull` first. A prebuilt package installed by hand is not upgraded: `upgrade` reports the new version, and you download its package the same way. After upgrading it runs `bitgit doctor --fix` once, so that the bitgit path recorded in existing task clones keeps working.
 
 To turn off the check and the notice (`bitgit upgrade` still works by hand):
 

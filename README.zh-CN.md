@@ -11,9 +11,16 @@ bitgit 给每个开发任务建一套独立的 git clone，用来代替"每个�
 
 ## 安装
 
-三种方式任选一种，只支持 macOS 和 Linux。
+四种方式任选一种，只支持 macOS 和 Linux。预编译包（Homebrew 也用它）覆盖这些平台：
 
-Homebrew（tap 是 [`gq-guo/homebrew-tap`](https://github.com/gq-guo/homebrew-tap)）：
+| 平台 | 目标 |
+| --- | --- |
+| macOS 11 或更新，Apple 芯片 | `aarch64-apple-darwin` |
+| macOS 10.12 或更新，Intel | `x86_64-apple-darwin` |
+| Linux arm64，glibc 2.35 或更新（如 Ubuntu 22.04、Debian 12） | `aarch64-unknown-linux-gnu` |
+| Linux x86_64，glibc 2.35 或更新 | `x86_64-unknown-linux-gnu` |
+
+Homebrew（tap 是 [`gq-guo/homebrew-tap`](https://github.com/gq-guo/homebrew-tap)）装的是预编译二进制，不需要 Rust：
 
 ```bash
 brew install gq-guo/tap/bitgit
@@ -21,10 +28,24 @@ brew install gq-guo/tap/bitgit
 
 Homebrew 提示 `Refusing to load formula ... from untrusted tap` 时，先运行 `brew trust gq-guo/tap`，再装一次。
 
-cargo（需要 Rust 1.89 或更新）：
+从 [Releases](https://github.com/gq-guo/bitgit/releases) 下载预编译包，用 `SHA256SUMS` 校验：
 
 ```bash
-cargo install --locked --git https://github.com/gq-guo/bitgit --tag v0.0.1
+tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/gq-guo/bitgit/releases/latest); tag=${tag##*/}
+target=aarch64-apple-darwin                          # 换成上表里你的平台
+curl -fsSLO "https://github.com/gq-guo/bitgit/releases/download/$tag/bitgit-$tag-$target.tar.gz"
+curl -fsSLO "https://github.com/gq-guo/bitgit/releases/download/$tag/SHA256SUMS"
+shasum -a 256 -c --ignore-missing SHA256SUMS         # 或：sha256sum -c --ignore-missing SHA256SUMS
+tar -xzf "bitgit-$tag-$target.tar.gz"
+mkdir -p ~/.local/bin && install -m 755 "bitgit-$tag-$target/bitgit" ~/.local/bin/   # PATH 里任一目录
+```
+
+包里还有 `LICENSE`、两份 README 和 `skills/`。macOS 上用浏览器下载的包会被隔离，第一次运行前执行 `xattr -d com.apple.quarantine bitgit`。
+
+cargo（需要 Rust 1.89 或更新），`tag` 取自上面第一行：
+
+```bash
+cargo install --locked --git https://github.com/gq-guo/bitgit --tag "$tag"
 ```
 
 从源码：
@@ -34,7 +55,7 @@ git clone https://github.com/gq-guo/bitgit && cd bitgit
 cargo install --locked --path .
 ```
 
-`bitgit --version` 看装的是哪个版本和提交，如 `bitgit 0.0.1 (v0.0.1)`（Homebrew）或 `bitgit 0.0.1 (abc1234 2026-01-01)`（从 git 检出构建；有未提交改动时带 `-dirty`）。
+`bitgit --version` 看装的是哪个版本、由哪个提交构建，如 `bitgit 0.0.1 (abc1234 2026-01-01)`；检出有未提交改动时带 `-dirty`。
 
 给 Claude Code 用：把 `skills/bitgit` 链接到 `~/.claude/skills/bitgit`，agent 在有 `.bitgit.toml` 的项目里就会用 bitgit 建任务。Homebrew 装的在 `$(brew --prefix)/share/bitgit/skills/bitgit`：
 
@@ -285,14 +306,14 @@ bitgit: 0.0.2 is available (you have 0.0.1); run: bitgit upgrade
 
 ```console
 $ bitgit upgrade --check          # 现在就查一次，只报告
-current  0.0.1 (v0.0.1)
+current  0.0.1 (abc1234 2026-01-01)
 latest   0.0.2
 install  Homebrew (/opt/homebrew/Cellar/bitgit/0.0.1/bin/bitgit)
 upgrade  brew upgrade bitgit
 $ bitgit upgrade                  # 按安装方式升级：brew upgrade，或 cargo install
 ```
 
-`upgrade` 先打印要运行的命令再运行；从源码目录装的，源码目录没有新提交时它只提示先 `git pull`。升级后它自动跑一次 `bitgit doctor --fix`，让已有任务 clone 里记的 bitgit 路径继续有效。
+`upgrade` 先打印要运行的命令再运行；从源码目录装的，源码目录没有新提交时它只提示先 `git pull`。手动装的预编译包它不升级，只报告新版本，照原样下载新包即可。升级后它自动跑一次 `bitgit doctor --fix`，让已有任务 clone 里记的 bitgit 路径继续有效。
 
 关掉检测和提示（`bitgit upgrade` 仍可手动用）：
 

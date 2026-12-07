@@ -1,0 +1,88 @@
+# Copies the formula of the latest gq-guo/bitgit Release into Formula/bitgit.rb.
+#
+# Runs every hour and by hand. The formula is the Release asset bitgit.rb;
+# it is committed only after these checks pass: valid Ruby, class Bitgit,
+# every URL inside the Release's download directory, version equal to the tag.
+name: update
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      SOURCE: gq-guo/bitgit
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - id: fetch
+        name: Download bitgit.rb from the latest Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dir=$RUNNER_TEMP/new
+          tag=$(gh release view --repo "$SOURCE" --json tagName --jq .tagName)
+          rm -rf "$dir"
+          gh release download "$tag" --repo "$SOURCE" --pattern bitgit.rb --dir "$dir"
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Check the formula
+        env:
+          TAG: ${{ steps.fetch.outputs.tag }}
+        run: |
+          set -euo pipefail
+          NEW=$RUNNER_TEMP/new/bitgit.rb
+          fail() { echo "error: $*" >&2; exit 1; }
+          [[ $TAG =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail "tag '$TAG' is not vX.Y.Z"
+          [[ -s $NEW ]] || fail "bitgit.rb is missing or empty"
+          ruby -c "$NEW" > /dev/null || fail "bitgit.rb is not valid Ruby"
+
+          classes=$(grep -cE '^[[:space:]]*class[[:space:]]' "$NEW" || true)
+          [[ $classes == 1 ]] && grep -qx 'class Bitgit < Formula' "$NEW" || fail "bitgit.rb must define exactly class Bitgit < Formula"
+
+          prefix="https://github.com/$SOURCE/releases/download/$TAG/"
+          urls=$(grep -cE '^[[:space:]]*url[[:space:]]' "$NEW" || true)
+          (( urls > 0 )) || fail "bitgit.rb has no url"
+          while IFS= read -r line; do
+            [[ $line =~ ^[[:space:]]*url[[:space:]]+\"([^\"]*)\"[[:space:]]*$ ]] && [[ ${BASH_REMATCH[1]} == "$prefix"* ]] \
+              || fail "url outside $prefix: $line"
+          done < <(grep -E '^[[:space:]]*url[[:space:]]' "$NEW")
+          # Any other address in the file may only be the project homepage.
+          while IFS= read -r u; do
+            [[ $u == "$prefix"* || $u == "https://github.com/$SOURCE" ]] || fail "unexpected URL: $u"
+          done < <(grep -oE '[a-zA-Z][a-zA-Z0-9+.-]*://[^"'"'"'[:space:]]*' "$NEW" || true)
+
+          versions=$(grep -cE '^[[:space:]]*version[[:space:]]' "$NEW" || true)
+          [[ $versions == 1 ]] && grep -qxF "  version \"${TAG#v}\"" "$NEW" || fail "version must be ${TAG#v}, once"
+          echo "bitgit.rb for $TAG passes the checks"
+
+      - name: Commit if changed
+        env:
+          TAG: ${{ steps.fetch.outputs.tag }}
+        run: |
+          set -euo pipefail
+          NEW=$RUNNER_TEMP/new/bitgit.rb
+          mkdir -p Formula
+          if cmp -s "$NEW" Formula/bitgit.rb; then
+            echo "Formula/bitgit.rb is already $TAG"
+            exit 0
+          fi
+          cp "$NEW" Formula/bitgit.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/bitgit.rb
+          git commit -m "bitgit $TAG"
+          git push

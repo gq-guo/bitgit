@@ -1,0 +1,161 @@
+# Builds prebuilt packages and publishes a GitHub Release.
+#
+# - Push a tag vX.Y.Z (equal to Cargo.toml's version): build four targets,
+#   then create or update the Release vX.Y.Z with the packages, their
+#   checksums, SHA256SUMS and the Homebrew formula bitgit.rb.
+# - Run by hand (workflow_dispatch): the same build, kept as workflow
+#   artifacts only; nothing is published and no tag is needed.
+name: release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # The toolchain every release is built and tested with.
+  RUST_TOOLCHAIN: "1.99.0"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        name: Check the tag against Cargo.toml
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = push ]; then
+            version=$(scripts/release/version.sh "$REF_NAME")
+          else
+            version=$(scripts/release/version.sh)
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "version $version"
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            macos: "11.0"
+            test: true
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+            macos: "10.12"
+            test: false
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+            test: true
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+            test: false
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+      # Oldest macOS the binary runs on: Rust's floor for each target, which
+      # also covers clonefile(2) (macOS 10.12). Ignored on Linux.
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET" --no-self-update
+          rustup override set "$RUST_TOOLCHAIN"
+          rustc --version
+          git --version
+      - name: Test
+        if: matrix.test
+        run: |
+          set -euo pipefail
+          cargo test --locked
+      - name: Build
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "$TARGET"
+      - name: Package
+        run: |
+          set -euo pipefail
+          scripts/release/package.sh "$TARGET" "$VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Checksums and formula, also on manual runs, so they are tried before a tag.
+  assemble:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS and bitgit.rb
+        run: |
+          set -euo pipefail
+          scripts/release/assemble.sh "$VERSION" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: assemble
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: dist
+      - name: Create or update the Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/*.tar.gz dist/*.sha256 dist/SHA256SUMS dist/bitgit.rb)
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            # A rerun for the same tag replaces the assets.
+            gh release upload "$TAG" "${files[@]}" --clobber
+          else
+            gh release create "$TAG" "${files[@]}" --title "$TAG" --generate-notes --verify-tag
+          fi
+          gh release view "$TAG" --json url,assets --jq '.url, (.assets[].name)'
