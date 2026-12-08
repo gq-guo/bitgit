@@ -2,7 +2,9 @@
 //! PATH. Repos use `https://github.com/acme/<name>.git` URLs, which git
 //! rewrites to local `TestRemote`s (`url.<path>.insteadOf`), so pushes and
 //! `ls-remote` work offline while bitgit sees real GitHub push URLs. The
-//! real `gh` is never run: PATH is `<fake bin>:/usr/bin:/bin`.
+//! real `gh` is never run: PATH is only `<fake bin>`, which links the
+//! programs bitgit starts by name (git, cp, sh) and holds the fake gh unless
+//! a test leaves it out, wherever the machine keeps its own gh.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -44,7 +46,7 @@ struct Env {
     dir: TestDir,
     home: PathBuf,
     proj: PathBuf,
-    /// Holds `git` (symlink) and, unless `no_gh`, the fake `gh`.
+    /// Links to `git`, `cp`, `sh` and, unless `gh` is false, the fake `gh`.
     bin: PathBuf,
     log: PathBuf,
     modes: String,
@@ -60,7 +62,9 @@ impl Env {
         let dir = TestDir::new();
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        std::os::unix::fs::symlink(real_git(), bin.join("git")).unwrap();
+        for tool in ["git", "cp", "sh"] {
+            std::os::unix::fs::symlink(on_path(tool), bin.join(tool)).unwrap();
+        }
         if gh {
             let gh = bin.join("gh");
             std::fs::write(&gh, FAKE_GH).unwrap();
@@ -98,7 +102,7 @@ impl Env {
         c.args(args)
             .current_dir(cwd)
             .env("BITGIT_HOME", &self.home)
-            .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
+            .env("PATH", &self.bin)
             .env("FAKE_GH_LOG", &self.log)
             .env("FAKE_GH_MODES", &self.modes)
             .env("GIT_CONFIG_COUNT", "2");
@@ -165,11 +169,12 @@ fn stderr(out: &Output) -> String {
 }
 
 /// The git found on the test's own PATH.
-fn real_git() -> PathBuf {
+/// `name` on the test's own PATH.
+fn on_path(name: &str) -> PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").unwrap())
-        .map(|d| d.join("git"))
+        .map(|d| d.join(name))
         .find(|p| p.is_file())
-        .expect("git on PATH")
+        .unwrap_or_else(|| panic!("{name} not on PATH"))
 }
 
 /// Sha of `branch` on the remote, if it exists.
@@ -421,7 +426,6 @@ fn failed_pr_keeps_the_task_and_reports_redacted_stderr() {
 
 #[test]
 fn missing_gh_fails_before_anything_is_pushed_or_deleted() {
-    assert!(!Path::new("/usr/bin/gh").exists() && !Path::new("/bin/gh").exists());
     let env = Env::new(true, [None, None], false);
     env.ok(&["run", "--task", "T-4"]);
     env.commit("T-4", "api");

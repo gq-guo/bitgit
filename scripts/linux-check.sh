@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Runs bitgit's checks on Linux inside the official `rust` Docker image.
+# Runs bitgit's checks on Linux in Docker.
 #
 #   scripts/linux-check.sh [image]        # default image: rust:1.99
+#   scripts/linux-check.sh runner         # like GitHub's ubuntu-22.04 runner
 #
 # The repo is mounted read-only; build output and the cargo registry live in
 # the Docker volume `bitgit-linux-cache` (never in the macOS `target/`).
@@ -11,6 +12,39 @@
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 image=${1:-rust:1.99}
+
+# runner: ubuntu:22.04 with git from the git-core PPA and gh at /usr/bin/gh
+# (as on GitHub's runner image), the release workflow's Rust version, a
+# non-root user, and the sources copied into the container's own overlay
+# filesystem (no reflink). All tests run, failures do not stop the run.
+if [[ $image == runner ]]; then
+  toolchain=$(sed -n 's/^  RUST_TOOLCHAIN: "\(.*\)"$/\1/p' "$repo/.github/workflows/release.yml")
+  [[ -n $toolchain ]] || { echo "error: no RUST_TOOLCHAIN in release.yml" >&2; exit 1; }
+  tag=bitgit-runner-2204:$toolchain
+  docker build -q -t "$tag" --build-arg "RUST_TOOLCHAIN=$toolchain" - > /dev/null <<'DOCKERFILE'
+FROM ubuntu:22.04
+ARG RUST_TOOLCHAIN
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev gpg-agent software-properties-common gh \
+ && add-apt-repository -y ppa:git-core/ppa \
+ && apt-get install -y --no-install-recommends git \
+ && rm -rf /var/lib/apt/lists/*
+RUN useradd -m -u 1001 runner
+USER runner
+ENV PATH=/home/runner/.cargo/bin:$PATH
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+  | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+DOCKERFILE
+  exec docker run --rm -v "$repo":/src:ro "$tag" bash -euo pipefail -c '
+mkdir ~/bitgit
+tar -C /src --exclude=./target --exclude=./.git -cf - . | tar -C ~/bitgit -xf -
+cd ~/bitgit
+echo "== $(id -un) (uid $(id -u)), $(rustc --version), $(git --version), gh at $(command -v gh)"
+echo "== filesystems: $(stat -f -c %T .) for the build, $(stat -f -c %T "${TMPDIR:-/tmp}") for temp files"
+cargo test --locked --no-fail-fast
+'
+fi
 
 docker volume create bitgit-linux-cache >/dev/null
 exec docker run --rm \

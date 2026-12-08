@@ -605,7 +605,8 @@ fn source_install_reinstalls_from_the_checkout_only_when_it_moved() {
     let f = fx(&[tag(&up(1))]);
     let src = Path::new(bitgit::SOURCE_DIR);
     if !src.join(".git").exists() {
-        return; // built from a source archive: not a source install
+        eprintln!("skipping: built from a source archive, not a git checkout");
+        return;
     }
     let log = f.remote.root().join("cargo.log");
     let bin = TestDir::new();
