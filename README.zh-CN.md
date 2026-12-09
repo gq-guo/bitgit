@@ -55,7 +55,7 @@ git clone https://github.com/gq-guo/bitgit && cd bitgit
 cargo install --locked --path .
 ```
 
-`bitgit --version` 看装的是哪个版本、由哪个提交构建，如 `bitgit 0.0.1 (abc1234 2026-01-01)`；检出有未提交改动时带 `-dirty`。
+`bitgit --version` 看装的是哪个版本、由哪个提交构建，如 `bitgit 0.0.2 (abc1234 2026-01-01)`；检出有未提交改动时带 `-dirty`。
 
 给 Claude Code 用：把 `skills/bitgit` 链接到 `~/.claude/skills/bitgit`，agent 在有 `.bitgit.toml` 的项目里就会用 bitgit 建任务。Homebrew 装的在 `$(brew --prefix)/share/bitgit/skills/bitgit`：
 
@@ -76,7 +76,7 @@ ln -sfn "$PWD/skills/bitgit" ~/.claude/skills/bitgit                          # 
 
 ```console
 $ bitgit doctor
-ok    bitgit: bitgit 0.0.1 (abc1234 2026-01-01) [/Users/x/src/bitgit]
+ok    bitgit: bitgit 0.0.2 (abc1234 2026-01-01) [/Users/x/src/bitgit]
 ok    git: git version 2.56.0
 ok    filesystem: copy-on-write supported [/Users/x/.bitgit/templates]
 ok    filesystem: hard links work [/Users/x/.bitgit]
@@ -85,7 +85,7 @@ ok    uploadpack: 5 template(s) and task clone(s) point to an existing bitgit
 ok    template-config: 3 template(s) configured
 ok    residue: no leftovers
 ok    gh: gh found [/usr/local/bin/gh]
-ok    update: 0.0.1 is the latest release (checked less than an hour ago)
+ok    update: 0.0.2 is the latest release (checked less than an hour ago)
 ```
 
 ## 快速开始

@@ -55,7 +55,7 @@ git clone https://github.com/gq-guo/bitgit && cd bitgit
 cargo install --locked --path .
 ```
 
-`bitgit --version` shows the installed version and the commit it was built from, e.g. `bitgit 0.0.1 (abc1234 2026-01-01)`; `-dirty` is added when the checkout had uncommitted changes.
+`bitgit --version` shows the installed version and the commit it was built from, e.g. `bitgit 0.0.2 (abc1234 2026-01-01)`; `-dirty` is added when the checkout had uncommitted changes.
 
 For Claude Code: link `skills/bitgit` to `~/.claude/skills/bitgit`, and agents will use bitgit to create tasks in any project that has a `.bitgit.toml`. A Homebrew install keeps it in `$(brew --prefix)/share/bitgit/skills/bitgit`:
 
@@ -76,7 +76,7 @@ Run this once after installing:
 
 ```console
 $ bitgit doctor
-ok    bitgit: bitgit 0.0.1 (abc1234 2026-01-01) [/Users/x/src/bitgit]
+ok    bitgit: bitgit 0.0.2 (abc1234 2026-01-01) [/Users/x/src/bitgit]
 ok    git: git version 2.56.0
 ok    filesystem: copy-on-write supported [/Users/x/.bitgit/templates]
 ok    filesystem: hard links work [/Users/x/.bitgit]
@@ -85,7 +85,7 @@ ok    uploadpack: 5 template(s) and task clone(s) point to an existing bitgit
 ok    template-config: 3 template(s) configured
 ok    residue: no leftovers
 ok    gh: gh found [/usr/local/bin/gh]
-ok    update: 0.0.1 is the latest release (checked less than an hour ago)
+ok    update: 0.0.2 is the latest release (checked less than an hour ago)
 ```
 
 ## Quick start

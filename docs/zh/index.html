@@ -15,7 +15,7 @@
 <a class="skip" href="#content">跳到正文</a>
 
 <header class="topbar">
-  <a class="brand" href="index.html"><img src="../icon.svg" alt="" width="28" height="28">bitgit <span class="ver">0.0.1</span></a>
+  <a class="brand" href="index.html"><img src="../icon.svg" alt="" width="28" height="28">bitgit <span class="ver">0.0.2</span></a>
   <span class="spacer"></span>
   <nav aria-label="站点">
     <a href="../index.html" hreflang="en" lang="en">English</a>
@@ -137,7 +137,7 @@ cargo install --locked --path .</code></pre></div>
 </ul>
 <p>装好后跑一次 <code>bitgit doctor</code>，它会逐项检查：</p>
 <div class="code"><pre class="console"><code>$ bitgit doctor
-ok    bitgit: bitgit 0.0.1 (abc1234 2026-01-01) [/Users/x/src/bitgit]
+ok    bitgit: bitgit 0.0.2 (abc1234 2026-01-01) [/Users/x/src/bitgit]
 ok    git: git version 2.56.0
 ok    filesystem: copy-on-write supported [/Users/x/.bitgit/templates]
 ok    filesystem: hard links work [/Users/x/.bitgit]
@@ -146,8 +146,8 @@ ok    uploadpack: 5 template(s) and task clone(s) point to an existing bitgit
 ok    template-config: 3 template(s) configured
 ok    residue: no leftovers
 ok    gh: gh found [/usr/local/bin/gh]
-ok    update: 0.0.1 is the latest release (checked less than an hour ago)</code></pre></div>
-<p><code>bitgit --version</code> 显示版本和构建它的提交，如 <code>bitgit 0.0.1 (abc1234 2026-01-01)</code>；构建时有未提交改动会带 <code>-dirty</code>。</p>
+ok    update: 0.0.2 is the latest release (checked less than an hour ago)</code></pre></div>
+<p><code>bitgit --version</code> 显示版本和构建它的提交，如 <code>bitgit 0.0.2 (abc1234 2026-01-01)</code>；构建时有未提交改动会带 <code>-dirty</code>。</p>
 
 <h2 id="quick-start">快速开始 <a class="anchor" href="#quick-start" aria-label="本节链接">#</a></h2>
 
@@ -498,14 +498,14 @@ skipped /Users/x/.bitgit/templates/.trash-V3THOLe1q51O: being deleted in the bac
 
 <h3 id="updates">更新 <a class="anchor" href="#updates" aria-label="本节链接">#</a></h3>
 <p>bitgit 每天最多一次用 <code>git ls-remote --tags</code> 列出公开仓库的 <code>v*</code> tag，在后台进程里做，不拖慢命令。除此之外不发送任何东西，检查失败就等第二天。有新版本时，<code>run</code> 和 <code>done</code> 在 stderr 多打一行（每个版本每天最多一次；stdout 和 <code>--json</code> 不变）：</p>
-<div class="code"><pre class="text"><code>bitgit: 0.0.2 is available (you have 0.0.1); run: bitgit upgrade</code></pre></div>
+<div class="code"><pre class="text"><code>bitgit: 0.0.3 is available (you have 0.0.2); run: bitgit upgrade</code></pre></div>
 <p><code>doctor</code> 的 <code>update</code> 行总是显示当前状态：</p>
-<div class="code"><pre class="text"><code>warn  update: 0.0.2 is available (you have 0.0.1)
+<div class="code"><pre class="text"><code>warn  update: 0.0.3 is available (you have 0.0.2)
       hint: bitgit upgrade</code></pre></div>
 <p><code>bitgit upgrade --check</code> 只报告；<code>bitgit upgrade</code> 先打印命令再执行：</p>
 <div class="code"><pre class="console"><code>$ bitgit upgrade --check
-current  0.0.1 (abc1234 2026-01-01)
-latest   0.0.2
+current  0.0.2 (abc1234 2026-01-01)
+latest   0.0.3
 install  source checkout /Users/x/src/bitgit (at abc12346d0a0, built from abc1234)
 upgrade  cargo install --locked --path /Users/x/src/bitgit</code></pre></div>
 <div class="table-wrap"><table>
