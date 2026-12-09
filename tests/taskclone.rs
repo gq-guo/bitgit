@@ -138,6 +138,43 @@ fn template_is_detached_branchless_and_set_up() {
     );
 }
 
+/// Every tracked file is older (in whole seconds) than the index, so git
+/// never treats an entry as "racily clean" and re-hashes it.
+fn assert_index_settled(dir: &Path) {
+    let secs = |p: &Path| {
+        std::fs::symlink_metadata(p)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let index = secs(&dir.join(".git/index"));
+    for f in git(dir, &["ls-files"]).lines() {
+        assert!(
+            secs(&dir.join(f)) < index,
+            "{f} is racily clean in {}",
+            dir.display()
+        );
+    }
+}
+
+#[test]
+fn template_index_is_never_racily_clean() {
+    let fx = Fx::new();
+    fx.tpl.ensure(&fx.cfg, DAY).unwrap();
+    assert_index_settled(&fx.tpl.dir);
+    fx.remote.commit("a/x.txt", "x2\n");
+    fx.update_store();
+    assert_eq!(fx.tpl.refresh(&fx.cfg).unwrap(), Ensured::Refreshed);
+    assert_eq!(
+        std::fs::read_to_string(fx.tpl.dir.join("a/x.txt")).unwrap(),
+        "x2\n"
+    );
+    assert_index_settled(&fx.tpl.dir);
+}
+
 #[test]
 fn template_sets_upload_pack_when_given() {
     let fx = Fx::new();

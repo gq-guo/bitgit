@@ -24,8 +24,14 @@ use crate::repoid::RepoId;
 pub const DEFAULT_TTL: Duration = Duration::from_secs(30);
 /// How long a caller waits for another process's fetch before giving up.
 pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(600);
+/// A refresh that may fall back to existing data waits no longer than this
+/// for another process's fetch.
+pub const STALE_WAIT: Duration = Duration::from_secs(60);
+pub use crate::config::DEFAULT_FETCH_TIMEOUT;
 
 const FETCH_MARK: &str = "bitgit-fetched";
+/// mtime = when the last failed refresh fetch gave up.
+const FAILED_MARK: &str = "bitgit-fetch-failed";
 
 /// A Store on disk (it may not exist yet: see [`Store::ensure`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +51,8 @@ pub struct Origin<'a> {
     pub branches: &'a [String],
     /// An existing local clone whose objects are fetched first (absolute path).
     pub seed: Option<&'a Path>,
+    /// Limit for the first fetch from `url`; `None` = [`DEFAULT_FETCH_TIMEOUT`].
+    pub fetch_timeout: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +60,11 @@ pub struct RefreshOpts {
     pub ttl: Duration,
     /// Ignore the TTL (`run --fresh`); a failed fetch is then an error.
     pub force: bool,
+    /// Without `force`, at most [`STALE_WAIT`] of it is spent waiting for
+    /// another process's fetch.
     pub lock_timeout: Duration,
+    /// A fetch still running after this is killed.
+    pub fetch_timeout: Duration,
 }
 
 impl Default for RefreshOpts {
@@ -61,6 +73,7 @@ impl Default for RefreshOpts {
             ttl: DEFAULT_TTL,
             force: false,
             lock_timeout: DEFAULT_LOCK_TIMEOUT,
+            fetch_timeout: DEFAULT_FETCH_TIMEOUT,
         }
     }
 }
@@ -136,6 +149,14 @@ impl Store {
 
     pub fn fetched_at(&self) -> Option<SystemTime> {
         fs::metadata(self.fetch_mark()).ok()?.modified().ok()
+    }
+
+    /// When the last failed refresh fetch gave up.
+    fn failed_at(&self) -> Option<SystemTime> {
+        fs::metadata(self.path.join(FAILED_MARK))
+            .ok()?
+            .modified()
+            .ok()
     }
 
     /// Stores are created under a temporary name and renamed into place, so
@@ -219,8 +240,9 @@ impl Store {
             }
         }
 
+        let limit = origin.fetch_timeout.unwrap_or(DEFAULT_FETCH_TIMEOUT);
         let started = SystemTime::now();
-        fetch_origin(&self.id, dir, true).map_err(|e| {
+        fetch_origin(&self.id, dir, true, limit).map_err(|e| {
             Error::new(
                 format!("cannot fetch {} from {}", self.id, origin.url),
                 format!("git ls-remote {}", origin.url),
@@ -235,7 +257,7 @@ impl Store {
             Git::new(dir).args(["update-ref", "-d", seed_ref]).run()?;
         }
 
-        let branch = remote_default_branch(dir).map_err(|e| {
+        let branch = remote_default_branch(dir, limit).map_err(|e| {
             Error::new(
                 format!("cannot read the default branch of {}", origin.url),
                 format!("git ls-remote --symref {} HEAD", origin.url),
@@ -254,13 +276,15 @@ impl Store {
         }
         Git::new(dir).args(["symbolic-ref", "HEAD", &head]).run()?;
         keep_largest_pack(dir)?;
-        write_mark(dir, started)?;
+        write_mark(dir, FETCH_MARK, started)?;
         Ok(())
     }
 
     /// Makes the Store fresh enough: no network within the TTL, else one
     /// fetch under the exclusive lock (waiters re-check and reuse it); if the
     /// fetch fails and the Store has data, warns and keeps it, unless forced.
+    /// A failure is shared like a success: whoever was already waiting for
+    /// that fetch uses the existing data instead of trying again.
     pub fn refresh(&self, opts: &RefreshOpts) -> Result<Refresh> {
         if !self.exists() {
             return Err(Error::new(
@@ -272,7 +296,12 @@ impl Store {
         if !opts.force && self.is_fresh(opts.ttl) {
             return Ok(Refresh::Fresh);
         }
-        let _lock = match self.acquire(opts.lock_timeout) {
+        let wait = if opts.force {
+            opts.lock_timeout
+        } else {
+            opts.lock_timeout.min(STALE_WAIT)
+        };
+        let _lock = match self.acquire(wait) {
             Ok(lock) => lock,
             Err(e) if !opts.force && self.has_data() => {
                 diag::warn(format!("{}; using existing data of {}", e.reason, self.id));
@@ -289,10 +318,21 @@ impl Store {
         if joined {
             return Ok(Refresh::Joined);
         }
+        if !opts.force && self.failed_at().is_some_and(|t| t >= asked) && self.has_data() {
+            diag::warn(format!(
+                "another bitgit could not fetch {} just now, using existing data",
+                self.id
+            ));
+            return Ok(Refresh::Stale);
+        }
         let started = SystemTime::now();
-        match fetch_origin(&self.id, &self.path, false) {
+        let fetched = fetch_origin(&self.id, &self.path, false, opts.fetch_timeout);
+        if fetched.is_err() {
+            let _ = write_mark(&self.path, FAILED_MARK, SystemTime::now());
+        }
+        match fetched {
             Ok(()) => {
-                write_mark(&self.path, started)?;
+                write_mark(&self.path, FETCH_MARK, started)?;
                 Ok(Refresh::Fetched)
             }
             Err(e) if !opts.force && self.has_data() => {
@@ -392,9 +432,15 @@ impl Store {
     }
 }
 
-/// `git fetch --prune origin`, never prompting for credentials. Records a
-/// `fetch` event in the logs of the `BITGIT_HOME` that holds `dir`.
-fn fetch_origin(id: &RepoId, dir: &Path, initial: bool) -> std::result::Result<(), GitError> {
+/// `git fetch --prune origin`, never prompting for credentials and killed
+/// (with ssh or whatever else it started) after `limit`. Records a `fetch`
+/// event in the logs of the `BITGIT_HOME` that holds `dir`.
+fn fetch_origin(
+    id: &RepoId,
+    dir: &Path,
+    initial: bool,
+    limit: Duration,
+) -> std::result::Result<(), GitError> {
     // Transfer size = growth of objects/ (only Store-lock holders write
     // there). Approximate: received packs are stored as sent plus their
     // .idx/.rev (~30 bytes/object more); fetches under fetch.unpackLimit
@@ -406,6 +452,7 @@ fn fetch_origin(id: &RepoId, dir: &Path, initial: bool) -> std::result::Result<(
     let res = Git::new(dir)
         .args(["fetch", "--prune", "--quiet", "origin"])
         .env("GIT_TERMINAL_PROMPT", "0")
+        .timeout(limit)
         .run()
         .map(drop);
     let kind = metrics::Kind::Fetch {
@@ -467,10 +514,11 @@ pub(crate) fn valid_ref(full: &str, pattern: bool) -> Result<bool> {
 }
 
 /// Default branch from `git ls-remote --symref origin HEAD`.
-fn remote_default_branch(dir: &Path) -> std::result::Result<String, String> {
+fn remote_default_branch(dir: &Path, limit: Duration) -> std::result::Result<String, String> {
     let out = Git::new(dir)
         .args(["ls-remote", "--symref", "origin", "HEAD"])
         .env("GIT_TERMINAL_PROMPT", "0")
+        .timeout(limit)
         .read()
         .map_err(|e| e.to_string())?;
     parse_symref(&out).ok_or_else(|| format!("no HEAD symref in ls-remote output:\n{out}"))
@@ -509,12 +557,12 @@ fn keep_largest_pack(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_mark(dir: &Path, at: SystemTime) -> Result<()> {
+fn write_mark(dir: &Path, name: &str, at: SystemTime) -> Result<()> {
     let file = File::options()
         .write(true)
         .create(true)
         .truncate(true)
-        .open(dir.join(FETCH_MARK))?;
+        .open(dir.join(name))?;
     file.set_modified(at)?;
     Ok(())
 }

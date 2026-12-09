@@ -156,6 +156,7 @@ impl Template {
             checkout_default(&tmp, &self.store)?;
             delete_local_branches(&tmp, None)?;
             run_setup(&tmp, cfg)?;
+            settle_index(&tmp)?;
             write_stamp(&tmp)?;
             if self.dir.exists() {
                 taskclone::remove(&self.dir, self.locks_dir())?; // the old one (rebuild) or a broken leftover
@@ -176,9 +177,14 @@ impl Template {
     /// rebuilds it.
     fn refresh_locked(&self, cfg: &CloneConfig) -> Result<()> {
         let res = (|| -> Result<()> {
+            let before = head(&self.dir);
             fetch_local(&self.dir)?;
             checkout_default(&self.dir, &self.store)?;
             run_setup(&self.dir, cfg)?;
+            // Same commit: checkout wrote no file, the index is still settled.
+            if head(&self.dir) != before {
+                settle_index(&self.dir)?;
+            }
             write_stamp(&self.dir)
         })();
         if res.is_err() {
@@ -258,6 +264,30 @@ pub(crate) fn fetch_local(dir: &Path) -> Result<()> {
             "git-upload-pack",
             "origin",
         ])
+        .run()?;
+    Ok(())
+}
+
+fn head(dir: &Path) -> Option<String> {
+    Git::new(dir).args(["rev-parse", "HEAD"]).read().ok()
+}
+
+/// Rewrites the index in a later second than every file in the work tree.
+/// git without nanosecond timestamps (the default build) treats an entry
+/// whose mtime is in the same second as the index as "racily clean" and
+/// re-hashes the file on every read until the index is rewritten later:
+/// without this, each task clone copied from the template re-hashes every
+/// file in its first checkout (most of `run`'s time on a 5,000-file repo).
+/// Waits at most one second, once per template build or refresh that
+/// moved the template to another commit.
+fn settle_index(dir: &Path) -> Result<()> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let rest = Duration::from_secs(1) - Duration::from_nanos(u64::from(now.subsec_nanos()));
+    std::thread::sleep(rest + Duration::from_millis(10));
+    Git::new(dir)
+        .args(["update-index", "-q", "--really-refresh"])
         .run()?;
     Ok(())
 }

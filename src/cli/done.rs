@@ -23,7 +23,7 @@ use crate::metrics::{self, Kind};
 use crate::paths::Paths;
 use crate::progress;
 use crate::repoid::RepoId;
-use crate::safety::{self, Fix, Report};
+use crate::safety::{self, Fix, Hashing, Report};
 use crate::store::{DEFAULT_LOCK_TIMEOUT, RefreshOpts, Store};
 use crate::taskclone;
 use crate::template;
@@ -190,7 +190,8 @@ pub fn run(args: Args) -> Result<()> {
         print!("discarding:\n{detail}");
     }
 
-    let prs: Vec<PrOutput> = plans.iter().map(open_pr).collect();
+    // One gh round trip (~3 s) per repo, all at once; results in plan order.
+    let prs: Vec<PrOutput> = common::parallel(&plans, open_pr);
     let failed: Vec<&PrOutput> = prs
         .iter()
         .filter(|p| p.pr_state == PrState::Failed)
@@ -599,19 +600,13 @@ fn judge_all(
     ctx: (&Paths, &ProjectManifest, &TaskId),
     pushes: &[Vec<String>],
 ) -> Vec<Verdict> {
-    std::thread::scope(|s| {
-        let handles: Vec<_> = repos
-            .iter()
-            .enumerate()
-            .map(|(i, e)| {
-                let push = pushes.get(i).map_or(&[][..], Vec::as_slice);
-                s.spawn(move || judge(e, ctx, push))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("done worker panicked"))
-            .collect()
+    // The pool's threads are shared out: one repo may hash its work tree
+    // with all of them, eight repos with one each.
+    let jobs = (common::max_parallel() / repos.len().max(1)).max(1);
+    let indexed: Vec<(usize, &RepoEntry)> = repos.iter().enumerate().collect();
+    common::parallel(&indexed, |&(i, e)| {
+        let push = pushes.get(i).map_or(&[][..], Vec::as_slice);
+        judge(e, ctx, push, jobs)
     })
 }
 
@@ -620,6 +615,7 @@ fn judge(
     e: &RepoEntry,
     (paths, project, task): (&Paths, &ProjectManifest, &TaskId),
     push: &[String],
+    jobs: usize,
 ) -> Verdict {
     let mut v = Verdict {
         name: e.name.clone(),
@@ -634,7 +630,7 @@ fn judge(
         return v; // never created (pending): nothing to lose
     }
     let mut pushed = Vec::new();
-    let res = evaluate(e, push, &mut pushed);
+    let res = evaluate(e, push, &mut pushed, jobs);
     if !pushed.is_empty() {
         sync_store(e, paths, &pushed);
     }
@@ -691,7 +687,12 @@ fn judge(
 
 /// Pushes `push` (each to the same name on `origin`; those that made it
 /// into `pushed`), then checks.
-fn evaluate(e: &RepoEntry, push: &[String], pushed: &mut Vec<String>) -> Result<Report> {
+fn evaluate(
+    e: &RepoEntry,
+    push: &[String],
+    pushed: &mut Vec<String>,
+    jobs: usize,
+) -> Result<Report> {
     let clone = &e.path;
     for b in push {
         let step = progress::step("pushing", format!("{}: {b}", e.name));
@@ -702,7 +703,7 @@ fn evaluate(e: &RepoEntry, push: &[String], pushed: &mut Vec<String>) -> Result<
         step.done(true);
         pushed.push(b.clone());
     }
-    Ok(safety::check(clone)?)
+    Ok(safety::check_with(clone, Hashing::parallel(jobs))?)
 }
 
 /// Lets the Store see `pushed` now, not after its TTL: a `run -b <that
@@ -714,10 +715,14 @@ fn sync_store(e: &RepoEntry, paths: &Paths, pushed: &[String]) {
         return;
     }
     let step = progress::step("fetching origin for", &e.name);
+    let fetch_timeout = crate::config::Config::load(paths)
+        .map(|c| c.fetch_timeout)
+        .unwrap_or(crate::config::DEFAULT_FETCH_TIMEOUT);
     let opts = RefreshOpts {
         ttl: std::time::Duration::ZERO,
         force: true,
         lock_timeout: DEFAULT_LOCK_TIMEOUT,
+        fetch_timeout,
     };
     let res = store.refresh(&opts);
     step.done(res.is_ok());

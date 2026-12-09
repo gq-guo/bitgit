@@ -191,6 +191,109 @@ fn commit_on_detached_head_is_unsafe() {
 }
 
 #[test]
+fn commit_left_on_detached_head_by_a_switch_is_unsafe() {
+    let f = Fixture::new();
+    f.push();
+    f.git(&["checkout", "--quiet", "--detach"]);
+    let sha = f.commit("d.txt", "d", "detached work");
+    f.git(&["switch", "--quiet", BRANCH]);
+    let r = f.check();
+    assert!(!r.safe, "{r:#?}");
+    assert_eq!(r.unpushed.len(), 1, "{r:#?}");
+    assert!(r.unpushed[0].ref_name.starts_with("HEAD@{"), "{r:#?}");
+    assert_eq!(r.unpushed[0].commits[0].sha, sha);
+    assert!(
+        r.pushable().is_empty(),
+        "not a branch: --push cannot fix it"
+    );
+    let summary = r.loss_summary();
+    assert!(
+        summary.contains(&format!("git branch <name> {}", &sha[..12])),
+        "{summary}"
+    );
+
+    // Kept on a branch: judged through that branch instead.
+    f.git(&["branch", "rescue", &sha]);
+    let r = f.check();
+    assert_eq!(r.unpushed.len(), 1, "{r:#?}");
+    assert_eq!(r.unpushed[0].ref_name, "refs/heads/rescue");
+}
+
+#[test]
+fn commit_on_a_deleted_branch_is_unsafe() {
+    let f = Fixture::new();
+    f.push();
+    f.git(&["switch", "--quiet", "-c", "side"]);
+    let sha = f.commit("s.txt", "s", "side work");
+    f.git(&["switch", "--quiet", BRANCH]);
+    f.git(&["branch", "-D", "side"]);
+    let r = f.check();
+    assert!(!r.safe, "{r:#?}");
+    assert_eq!(r.unpushed[0].commits[0].sha, sha);
+}
+
+/// Rewritten or dropped commits that no checkout left behind are not
+/// reported: only the task branch's own commits count once it is pushed.
+fn pushed_and_safe(f: &Fixture) {
+    f.push();
+    let r = f.check();
+    assert!(r.safe, "{r:#?}");
+}
+
+#[test]
+fn amended_commit_is_not_left_behind() {
+    let f = Fixture::new();
+    f.commit("a.txt", "a", "first");
+    f.write("a.txt", "a2");
+    f.git(&["commit", "--quiet", "-a", "--amend", "-m", "first, amended"]);
+    pushed_and_safe(&f);
+}
+
+#[test]
+fn rebased_commits_are_not_left_behind() {
+    let f = Fixture::new();
+    f.commit("a.txt", "a", "mine");
+    // A checkout round trip first: the branch still exists, so the commit
+    // it was on before the rebase is judged through the branch.
+    f.git(&["switch", "--quiet", "-c", "base", "main"]);
+    f.commit("b.txt", "b", "on base");
+    f.git(&["switch", "--quiet", BRANCH]);
+    f.git(&["rebase", "--quiet", "base"]);
+    f.git(&["branch", "-D", "base"]);
+    pushed_and_safe(&f);
+}
+
+#[test]
+fn commit_dropped_by_reset_hard_is_not_left_behind() {
+    let f = Fixture::new();
+    f.commit("a.txt", "a", "keep");
+    f.commit("b.txt", "b", "drop");
+    f.git(&["reset", "--quiet", "--hard", "HEAD~1"]);
+    pushed_and_safe(&f);
+}
+
+#[test]
+fn cherry_pick_and_merge_leave_nothing_behind() {
+    let f = Fixture::new();
+    f.git(&["switch", "--quiet", "-c", "side"]);
+    let picked = f.commit("s.txt", "s", "to pick");
+    f.commit("t.txt", "t", "to merge");
+    f.git(&["switch", "--quiet", BRANCH]);
+    f.git(&["cherry-pick", picked.as_str()]);
+    f.git(&["merge", "--quiet", "--no-edit", "--no-ff", "side"]);
+    f.git(&["branch", "-D", "side"]);
+    pushed_and_safe(&f);
+}
+
+#[test]
+fn detached_round_trip_without_commits_leaves_nothing_behind() {
+    let f = Fixture::new();
+    f.git(&["checkout", "--quiet", "--detach", "main"]);
+    f.git(&["switch", "--quiet", BRANCH]);
+    assert!(f.check().safe);
+}
+
+#[test]
 fn upstream_tag_is_ignored_but_local_tag_is_unsafe() {
     let f = Fixture::with(|remote| {
         // A tag on a commit no remote branch contains.

@@ -6,10 +6,11 @@
 //!
 //! - [`check`]: uncommitted files, commits not on the real remote (all
 //!   branches, tags the Store does not have, other local refs, detached
-//!   HEAD), stashes, in-progress operations, extra worktrees. Commits are
-//!   first compared with the `origin` remote-tracking refs (no network);
-//!   only when a branch still has commits missing there is the real remote
-//!   asked with one `git ls-remote` per URL, see [`on_remote`].
+//!   HEAD, commits a checkout left only in the HEAD reflog), stashes,
+//!   in-progress operations, extra worktrees. Commits are first compared
+//!   with the `origin` remote-tracking refs (no network); only when a
+//!   branch still has commits missing there is the real remote asked with
+//!   one `git ls-remote` per URL, see [`on_remote`].
 //! - [`push`]: push a branch to the same name on `origin` (its pushurl).
 //! - [`Report::loss_summary`]: human-readable list of what deleting loses.
 
@@ -126,15 +127,45 @@ pub enum SafetyError {
 
 type Result<T> = std::result::Result<T, SafetyError>;
 
+/// How the work tree's contents are compared with the index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hashing {
+    /// Up to this many `git status` at once, each on part of the tree.
+    pub jobs: usize,
+    /// With fewer index entries than this, one `git status` does it all.
+    pub min_files: usize,
+}
+
+impl Hashing {
+    pub const SERIAL: Hashing = Hashing {
+        jobs: 1,
+        min_files: usize::MAX,
+    };
+
+    /// `jobs` at once on clones with at least 4,000 index entries.
+    pub fn parallel(jobs: usize) -> Hashing {
+        Hashing {
+            jobs,
+            min_files: 4000,
+        }
+    }
+}
+
 /// Runs all checks on the task clone at `clone`. No network access unless
 /// a branch has commits missing from every `origin` remote-tracking ref.
 pub fn check(clone: &Path) -> Result<Report> {
+    check_with(clone, Hashing::SERIAL)
+}
+
+/// [`check`], comparing file contents as `hashing` says. The verdict and
+/// every list are the same whichever way they are compared.
+pub fn check_with(clone: &Path, hashing: Hashing) -> Result<Report> {
     let git_dir = PathBuf::from(git(clone, ["rev-parse", "--absolute-git-dir"])?);
     let (unpushed, remote) = unpushed(clone)?;
     let mut report = Report {
         path: clone.to_owned(),
         safe: false,
-        uncommitted: uncommitted(clone, &git_dir)?,
+        uncommitted: uncommitted(clone, &git_dir, hashing)?,
         unpushed,
         stashes: stashes(clone)?,
         in_progress: in_progress(&git_dir),
@@ -257,7 +288,19 @@ impl Report {
             let n: usize = self.unpushed.iter().map(|r| r.commits.len()).sum();
             let _ = writeln!(s, "  unpushed commits ({n}):");
             for r in &self.unpushed {
-                let _ = writeln!(s, "    {}:", short_ref(&r.ref_name));
+                if r.ref_name.starts_with("HEAD@{") {
+                    // HEAD@{n} shifts as HEAD moves: name the commit instead.
+                    let tip = r
+                        .commits
+                        .first()
+                        .map_or("", |c| &c.sha[..c.sha.len().min(12)]);
+                    let _ = writeln!(
+                        s,
+                        "    left behind by a checkout (keep with: git branch <name> {tip}):"
+                    );
+                } else {
+                    let _ = writeln!(s, "    {}:", short_ref(&r.ref_name));
+                }
                 for c in &r.commits {
                     let _ = writeln!(s, "      {} {}", &c.sha[..c.sha.len().min(12)], c.subject);
                 }
@@ -328,7 +371,7 @@ fn resolve(clone: &Path, refname: &str) -> Result<Option<String>> {
     }
 }
 
-fn uncommitted(clone: &Path, git_dir: &Path) -> Result<Vec<FileChange>> {
+fn uncommitted(clone: &Path, git_dir: &Path, hashing: Hashing) -> Result<Vec<FileChange>> {
     // Never trust index stat data here: task clones run with
     // core.checkStat=minimal, and even strict stat checks miss a same-size
     // rewrite that keeps the mtime (cp -p, rsync -t) within the second of the
@@ -336,17 +379,53 @@ fn uncommitted(clone: &Path, git_dir: &Path) -> Result<Vec<FileChange>> {
     // on a throwaway copy of the index dated 1s after the epoch: every entry
     // is then "racily clean" and git compares file contents. Slower on large
     // trees (it hashes every file), but this check must never miss work.
+    // `<tag> <mode> <sha> <stage>\t<path>`, tag as `ls-files -v`.
+    let ls = git(clone, ["ls-files", "-v", "-s", "-z"])?;
+    let entries = index_entries(&ls);
     let scratch = tempfile::tempdir()?;
-    let index = scratch.path().join("index");
+    let parts = match entries.len() >= hashing.min_files {
+        true => parts(clone, git_dir, &entries, hashing.jobs)?,
+        false => None,
+    };
+    let mut files = match parts {
+        None => status(clone, git_dir, &scratch.path().join("index"), &[])?,
+        Some(parts) => status_in_parts(clone, git_dir, scratch.path(), &parts)?,
+    };
+    // `git status` skips entries flagged assume-unchanged / skip-worktree,
+    // so edits to them are invisible above. Flag them without proving a diff.
+    for &(tag, _, path) in &entries {
+        let status = if tag.is_ascii_lowercase() {
+            "assume-unchanged"
+        } else if tag == b'S' && clone.join(path).symlink_metadata().is_ok() {
+            "skip-worktree" // present on disk despite being skipped
+        } else {
+            continue;
+        };
+        files.push(FileChange {
+            path: path.to_owned(),
+            status: status.to_owned(),
+        });
+    }
+    Ok(files)
+}
+
+/// `git status` of `pathspec` (all when empty) against a copy of the index
+/// at `index` dated near the epoch, parsed.
+fn status(
+    clone: &Path,
+    git_dir: &Path,
+    index: &Path,
+    pathspec: &[String],
+) -> Result<Vec<FileChange>> {
     let real_index = git_dir.join("index");
     let mut status = Git::new(clone);
     if real_index.exists() {
-        std::fs::copy(&real_index, &index)?;
+        std::fs::copy(&real_index, index)?;
         std::fs::File::options()
             .write(true)
-            .open(&index)?
+            .open(index)?
             .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))?;
-        status = status.env("GIT_INDEX_FILE", &index);
+        status = status.env("GIT_INDEX_FILE", index);
     }
     // -z: paths are raw (no quoting); a rename/copy is followed by its source.
     let out = status
@@ -362,6 +441,7 @@ fn uncommitted(clone: &Path, git_dir: &Path) -> Result<Vec<FileChange>> {
             "-z",
             "--untracked-files=all",
         ])
+        .args(pathspec.iter().map(|p| format!(":(literal){p}")))
         .read()?;
     let mut files = Vec::new();
     let mut fields = out.split('\0').filter(|f| !f.is_empty());
@@ -381,24 +461,130 @@ fn uncommitted(clone: &Path, git_dir: &Path) -> Result<Vec<FileChange>> {
             status: code.to_owned(),
         });
     }
-    // `git status` skips entries flagged assume-unchanged / skip-worktree,
-    // so edits to them are invisible above. Flag them without proving a diff.
-    let ls = git(clone, ["ls-files", "-v", "-z"])?;
-    for entry in ls.split('\0').filter(|f| f.len() > 2) {
-        let (tag, path) = (entry.as_bytes()[0], &entry[2..]);
-        let status = if tag.is_ascii_lowercase() {
-            "assume-unchanged"
-        } else if tag == b'S' && clone.join(path).symlink_metadata().is_ok() {
-            "skip-worktree" // present on disk despite being skipped
-        } else {
-            continue;
-        };
-        files.push(FileChange {
-            path: path.to_owned(),
-            status: status.to_owned(),
-        });
-    }
     Ok(files)
+}
+
+/// Splits the work tree for [`status_in_parts`]: the top-level names of
+/// every index entry and of everything on disk (but `.git`), dealt into up
+/// to `jobs` parts balanced by index entries. `None` (one `git status`)
+/// whenever splitting could change what `git status` reports or how:
+/// changes in the index (a rename is only seen whole), intent-to-add
+/// entries, no commit yet, submodules, sparse checkouts, unmerged entries,
+/// names that are not UTF-8, or fewer than two names or jobs.
+fn parts(
+    clone: &Path,
+    git_dir: &Path,
+    entries: &[(u8, &str, &str)],
+    jobs: usize,
+) -> Result<Option<Vec<Vec<String>>>> {
+    if jobs < 2 || git_dir.join("info/sparse-checkout").exists() {
+        return Ok(None);
+    }
+    let mut weight: BTreeMap<String, usize> = BTreeMap::new();
+    for &(tag, meta, path) in entries {
+        let mut f = meta.split(' '); // mode sha stage
+        let (mode, stage) = (f.next(), f.nth(1));
+        if tag == b'S' || mode == Some("160000") || stage != Some("0") || path.contains('\u{fffd}')
+        {
+            return Ok(None);
+        }
+        let top = path.split('/').next().unwrap_or(path);
+        *weight.entry(top.to_owned()).or_default() += 1;
+    }
+    for e in std::fs::read_dir(clone)? {
+        let name = e?.file_name();
+        let Some(name) = name.to_str() else {
+            return Ok(None);
+        };
+        if name != ".git" {
+            weight.entry(name.to_owned()).or_insert(1);
+        }
+    }
+    let jobs = jobs.min(weight.len());
+    if jobs < 2 {
+        return Ok(None);
+    }
+    let staged = Git::new(clone)
+        .args([
+            "diff-index",
+            "--cached",
+            "--quiet",
+            "--ita-visible-in-index",
+        ])
+        .args(["HEAD", "--"])
+        .succeeds();
+    if !matches!(staged, Ok(true)) {
+        return Ok(None);
+    }
+    // Heaviest name first into the lightest part.
+    let mut names: Vec<(&String, &usize)> = weight.iter().collect();
+    names.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    let mut parts: Vec<(usize, Vec<String>)> = vec![(0, Vec::new()); jobs];
+    for (name, w) in names {
+        let lightest = parts.iter_mut().min_by_key(|p| p.0).expect("jobs >= 2");
+        lightest.0 += w;
+        lightest.1.push(name.clone());
+    }
+    let parts: Vec<Vec<String>> = parts.into_iter().map(|p| p.1).collect();
+    // Together the parts are exactly every name, each once.
+    let mut all: Vec<&String> = parts.iter().flatten().collect();
+    all.sort();
+    if !all.iter().copied().eq(weight.keys()) {
+        debug_assert!(false, "parts do not cover the work tree");
+        return Ok(None);
+    }
+    Ok(Some(parts))
+}
+
+/// [`status`] of each part at once, merged in the order one `git status`
+/// prints: tracked changes by path, then untracked files by path.
+fn status_in_parts(
+    clone: &Path,
+    git_dir: &Path,
+    scratch: &Path,
+    parts: &[Vec<String>],
+) -> Result<Vec<FileChange>> {
+    let results: Vec<Result<Vec<FileChange>>> = std::thread::scope(|s| {
+        let handles: Vec<_> = parts
+            .iter()
+            .enumerate()
+            .map(|(i, part)| {
+                let index = scratch.join(format!("index-{i}"));
+                s.spawn(move || status(clone, git_dir, &index, part))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("status worker panicked"))
+            .collect()
+    });
+    let mut all = Vec::new();
+    for r in results {
+        all.extend(r?);
+    }
+    all.sort_by(|a, b| (a.status == "??", &a.path).cmp(&(b.status == "??", &b.path)));
+    all.dedup();
+    Ok(all)
+}
+
+/// `(tag, "<mode> <sha> <stage>", path)` of each `ls-files -v -s -z` entry.
+fn index_entries(ls: &str) -> Vec<(u8, &str, &str)> {
+    ls.split('\0')
+        .filter(|f| f.len() > 2)
+        .filter_map(|e| {
+            let (meta, path) = e.split_once('\t')?;
+            Some((e.as_bytes()[0], &meta[2..], path))
+        })
+        .collect()
+}
+
+/// The parts [`check_with`] would hash at once (`None`: one `git status`).
+/// For tests.
+pub fn content_parts(clone: &Path, jobs: usize) -> Result<Option<Vec<Vec<String>>>> {
+    let git_dir = PathBuf::from(git(clone, ["rev-parse", "--absolute-git-dir"])?);
+    let ls = git(clone, ["ls-files", "-v", "-s", "-z"])?;
+    let entries = index_entries(&ls);
+    parts(clone, &git_dir, &entries, jobs)
 }
 
 fn unpushed(clone: &Path) -> Result<(Vec<UnpushedRef>, RemoteView)> {
@@ -438,11 +624,82 @@ fn unpushed(clone: &Path) -> Result<(Vec<UnpushedRef>, RemoteView)> {
             by_ref = log_unpushed(clone, &walk, &remote.known)?;
         }
     }
-    let unpushed = by_ref
+    let mut unpushed: Vec<UnpushedRef> = by_ref
         .into_iter()
         .map(|(ref_name, commits)| UnpushedRef { ref_name, commits })
         .collect();
+    unpushed.extend(left_behind(clone)?);
     Ok((unpushed, remote))
+}
+
+/// Commits a checkout left behind: when HEAD moved away from a detached
+/// HEAD, or from a branch that no longer exists, the commit it was on is
+/// then held only by the HEAD reflog (e.g. commits made on a detached HEAD,
+/// then `git switch` back to the branch). Reported as `HEAD@{n}` when no
+/// ref reaches them; commits a branch, tag, remote-tracking ref or stash
+/// still holds are judged through that ref instead. Amends and rebases of
+/// an existing branch are not checkouts and are not reported.
+fn left_behind(clone: &Path) -> Result<Vec<UnpushedRef>> {
+    // No HEAD reflog (core.logAllRefUpdates=false): nothing to look at.
+    let Ok(log) = Git::new(clone)
+        .args(["reflog", "show", "--format=%H%x1f%gs", "HEAD", "--"])
+        .read()
+    else {
+        return Ok(Vec::new());
+    };
+    let entries: Vec<(&str, &str)> = log.lines().filter_map(|l| l.split_once('\x1f')).collect();
+    let mut left: Vec<(String, String)> = Vec::new(); // (sha, HEAD@{n})
+    for (i, (_, subject)) in entries.iter().enumerate() {
+        let Some(from) = subject
+            .strip_prefix("checkout: moving from ")
+            .and_then(|rest| rest.split_once(" to "))
+            .map(|(from, _)| from)
+        else {
+            continue;
+        };
+        // HEAD@{i+1} is where HEAD was before this checkout.
+        let Some((before, _)) = entries.get(i + 1) else {
+            continue;
+        };
+        if left.iter().any(|(sha, _)| sha == before)
+            || resolve(clone, &format!("refs/heads/{from}"))?.is_some()
+        {
+            continue;
+        }
+        left.push(((*before).to_owned(), format!("HEAD@{{{}}}", i + 1)));
+    }
+    if left.is_empty() {
+        return Ok(Vec::new());
+    }
+    let out = Git::new(clone)
+        // Full shas from the reflog: none parses as an option.
+        .args(["log", "--source", "--format=%H%x1f%S%x1f%s"])
+        .args(left.iter().map(|(sha, _)| sha))
+        .args(["--not", "--all"])
+        .read()?;
+    let mut by_ref: BTreeMap<String, Vec<Commit>> = BTreeMap::new();
+    for line in out.lines() {
+        let mut parts = line.splitn(3, '\x1f');
+        let (Some(sha), Some(source), Some(subject)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(SafetyError::Parse {
+                cmd: "log",
+                line: line.to_owned(),
+            });
+        };
+        let name = left
+            .iter()
+            .find(|(s, _)| s == source)
+            .map_or_else(|| source.to_owned(), |(_, n)| n.clone());
+        by_ref.entry(name).or_default().push(Commit {
+            sha: sha.to_owned(),
+            subject: subject.to_owned(),
+        });
+    }
+    Ok(by_ref
+        .into_iter()
+        .map(|(ref_name, commits)| UnpushedRef { ref_name, commits })
+        .collect())
 }
 
 /// Commits reachable from `walk` but not from any `origin` remote-tracking

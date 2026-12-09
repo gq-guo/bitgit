@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -73,7 +74,9 @@ struct Ctx<'a> {
     paths: &'a Paths,
     config: &'a Config,
     task: &'a Task,
-    seeds: &'a BTreeMap<RepoId, PathBuf>,
+    root: &'a Path,
+    /// Local clones to seed new Stores from; scanned only when one is created.
+    seeds: OnceLock<BTreeMap<RepoId, PathBuf>>,
     upload_pack: &'a str,
     fresh: bool,
     cow: bool,
@@ -166,7 +169,8 @@ pub fn run(args: Args) -> Result<()> {
         paths: &paths,
         config: &config,
         task: &task,
-        seeds: &common::seeds(&root, &config),
+        root: &root,
+        seeds: OnceLock::new(),
         upload_pack: &common::upload_pack_command()?,
         fresh: args.fresh,
         cow: fsprobe::cow_supported(&paths, &paths.templates_dir(), false)?,
@@ -181,7 +185,7 @@ pub fn run(args: Args) -> Result<()> {
                 .is_some_and(|e| e.state == RepoState::Pending)
         })
         .collect();
-    let bases = in_parallel(&todo, |spec| {
+    let bases = common::parallel(&todo, |spec| {
         let e = m.repo(&spec.name).expect("reconciled above");
         resolve_base(
             &ctx,
@@ -211,11 +215,28 @@ pub fn run(args: Args) -> Result<()> {
         diag::info(format!("resuming task {}", task.id()));
     }
 
-    // 4. Every clone in parallel.
-    let results = in_parallel(&specs, |spec| {
+    // 4. Every clone in parallel, then one manifest write for all that are
+    //    ready (a crash before it: reconcile finds clone + base_sha = ready).
+    let results = common::parallel(&specs, |spec| {
         let entry = m.repo(&spec.name).cloned().expect("reconciled above");
         assemble(&ctx, spec, entry)
     });
+    let built: Vec<&RepoEntry> = results
+        .iter()
+        .filter_map(|r| r.as_ref().ok())
+        .filter(|e| todo.iter().any(|t| t.name == e.name))
+        .collect();
+    if !built.is_empty() {
+        task.update(|m| {
+            for b in &built {
+                if let Some(e) = m.repo_mut(&b.name) {
+                    e.mode = b.mode;
+                    e.state = b.state;
+                }
+            }
+            Ok(())
+        })?;
+    }
     let mut repos = Vec::new();
     let mut failures = Vec::new();
     for (spec, res) in specs.iter().zip(results) {
@@ -259,30 +280,20 @@ pub fn run(args: Args) -> Result<()> {
         for r in &out.repos {
             // Where the clone's branch started: the pushed branch it continues, else base.
             let sha = r.continues.as_deref().unwrap_or(&r.base_sha);
+            let label = match &r.current_branch {
+                Some(b) => b.clone(),
+                None => common::branch_label(&r.path, &r.branch),
+            };
             println!(
                 "  {}  {}  {}  {}",
                 r.name,
-                common::branch_label(&r.path, &r.branch),
+                label,
                 &sha[..sha.len().min(12)],
                 r.path.display()
             );
         }
     }
     Ok(())
-}
-
-/// `f` on every item, each on its own thread; results in input order.
-fn in_parallel<T: Sync, R: Send>(
-    items: &[T],
-    f: impl Fn(&T) -> Result<R> + Sync,
-) -> Vec<Result<R>> {
-    std::thread::scope(|s| {
-        let handles: Vec<_> = items.iter().map(|i| s.spawn(|| f(i))).collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("repo worker panicked"))
-            .collect()
-    })
 }
 
 /// `-b`: a branch name git accepts (and no leading `-`).
@@ -389,7 +400,15 @@ fn resolve_base(
     let origin = Origin {
         url: &entry.url,
         branches,
-        seed: ctx.seeds.get(&entry.id).map(PathBuf::as_path),
+        seed: match store.exists() {
+            true => None,
+            false => ctx
+                .seeds
+                .get_or_init(|| common::seeds(ctx.root, ctx.config))
+                .get(&entry.id)
+                .map(PathBuf::as_path),
+        },
+        fetch_timeout: Some(ctx.config.fetch_timeout),
     };
     let created = store.ensure(&origin, DEFAULT_LOCK_TIMEOUT)?;
     if !created {
@@ -397,6 +416,7 @@ fn resolve_base(
             ttl: ctx.config.freshness_ttl,
             force: ctx.fresh,
             lock_timeout: DEFAULT_LOCK_TIMEOUT,
+            fetch_timeout: ctx.config.fetch_timeout,
         })?;
     }
     let default = default_branch(store.path())?;
@@ -459,8 +479,8 @@ fn similar_branches(store: &Path, name: &str) -> String {
     }
 }
 
-/// Builds the task clone of one repo whose base is resolved and marks it
-/// `ready`. Returns the entry as recorded.
+/// Builds the task clone of one repo whose base is resolved. Returns the
+/// entry as it is to be recorded (`ready`); the caller writes it.
 fn assemble(ctx: &Ctx, spec: &RepoSpec, entry: RepoEntry) -> Result<RepoEntry> {
     if entry.state == RepoState::Ready {
         return Ok(entry);
@@ -492,16 +512,15 @@ fn assemble(ctx: &Ctx, spec: &RepoSpec, entry: RepoEntry) -> Result<RepoEntry> {
         CloneMode::Cow => RunPath::Cow,
         CloneMode::Hardlink => RunPath::Fallback,
     };
-    let m = ctx.task.update_repo(&entry.name, |e| {
-        e.mode = Some(match mode {
-            CloneMode::Cow => manifest::CloneMode::Cow,
-            CloneMode::Hardlink => manifest::CloneMode::Hardlink,
-        });
-        e.state = RepoState::Ready;
-    })?;
+    let mut e = entry;
+    e.mode = Some(match mode {
+        CloneMode::Cow => manifest::CloneMode::Cow,
+        CloneMode::Hardlink => manifest::CloneMode::Hardlink,
+    });
+    e.state = RepoState::Ready;
     let ms = metrics::millis(started.elapsed());
-    metrics::record(ctx.paths, &entry.id, Kind::Run { ms, path });
-    Ok(m.repo(&entry.name).cloned().expect("updated above"))
+    metrics::record(ctx.paths, &e.id, Kind::Run { ms, path });
+    Ok(e)
 }
 
 /// The Store's default branch (its `HEAD`, set from the remote's).

@@ -21,6 +21,7 @@ pub fn create(remote: &TestRemote, home: &str, branches: &[String], seed: Option
         url: &remote.url(),
         branches,
         seed,
+        fetch_timeout: None,
     };
     assert!(store.ensure(&origin, DEFAULT_LOCK_TIMEOUT).unwrap());
     store

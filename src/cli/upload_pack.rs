@@ -6,7 +6,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use crate::config::{Config, DEFAULT_TTL};
+use crate::config::Config;
 use crate::diag;
 use crate::error::{Error, Result};
 use crate::gitx::Git;
@@ -27,16 +27,17 @@ pub fn run(args: Args) -> Result<()> {
         Ok(store) => {
             // Store::at checked the path is <home>/stores/<id>.git.
             let home = store.path().parent().and_then(Path::parent);
-            let ttl = match home.map(|h| Config::load(&Paths::new(h))) {
-                Some(Ok(config)) => config.freshness_ttl,
+            let config = match home.map(|h| Config::load(&Paths::new(h))) {
+                Some(Ok(config)) => config,
                 Some(Err(e)) => {
                     diag::warn(format!("{e}; using the default freshness.ttl"));
-                    DEFAULT_TTL
+                    Config::default()
                 }
-                None => DEFAULT_TTL,
+                None => Config::default(),
             };
             let opts = RefreshOpts {
-                ttl,
+                ttl: config.freshness_ttl,
+                fetch_timeout: config.fetch_timeout,
                 ..RefreshOpts::default()
             };
             let result = match store.refresh(&opts) {

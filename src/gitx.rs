@@ -11,8 +11,10 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 #[doc(hidden)]
 pub mod testutil;
@@ -23,13 +25,15 @@ pub struct Git {
     cmd: Command,
     /// Arguments as given (excluding `-C <dir>`), for error messages.
     args: Vec<OsString>,
+    /// Kill git if it runs longer (see [`Git::timeout`]).
+    timeout: Option<Duration>,
 }
 
 /// Failure of a git invocation.
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
     /// git could not be started (not installed, not on PATH, ...).
-    #[error("cannot run `{cmd}`: {source}")]
+    #[error("cannot run `{cmd}`: {source}{}", too_many_files(source))]
     Spawn {
         cmd: String,
         #[source]
@@ -68,7 +72,17 @@ impl Git {
         Git {
             cmd,
             args: Vec::new(),
+            timeout: None,
         }
+    }
+
+    /// Kills git and every process it started (ssh, a remote helper) with
+    /// `SIGKILL` if it has not exited after `limit`; the result is then
+    /// [`GitError::Failed`] with no exit code. git stays in our process
+    /// group, so Ctrl-C and a terminal prompt (ssh passphrase) still work.
+    pub fn timeout(mut self, limit: Duration) -> Self {
+        self.timeout = Some(limit);
+        self
     }
 
     pub fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
@@ -139,9 +153,97 @@ impl Git {
 
     fn output(mut self) -> Result<(Output, String), GitError> {
         let cmd = self.to_string();
-        match self.cmd.output() {
+        let out = match self.timeout {
+            None => self.cmd.output(),
+            Some(limit) => output_within(&mut self.cmd, limit),
+        };
+        match out {
             Ok(out) => Ok((out, cmd)),
             Err(source) => Err(GitError::Spawn { cmd, source }),
+        }
+    }
+}
+
+/// Like [`Command::output`], but kills the child and its descendants after
+/// `limit`. Output is read on threads; after a kill they are given a moment
+/// to finish and are otherwise left behind (a process that escaped the kill
+/// may hold the pipes open).
+fn output_within(cmd: &mut Command, limit: Duration) -> std::io::Result<Output> {
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            let _ = tx.send(buf);
+        });
+        rx
+    };
+    let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
+    let deadline = Instant::now() + limit;
+    let mut pause = Duration::from_millis(1);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Output {
+                status,
+                stdout: stdout.recv().unwrap_or_default(),
+                stderr: stderr.recv().unwrap_or_default(),
+            });
+        }
+        if Instant::now() >= deadline {
+            kill_tree(child.id());
+            break child.wait()?;
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(50));
+    };
+    let grace = Duration::from_millis(500);
+    let mut err = stderr.recv_timeout(grace).unwrap_or_default();
+    err.extend_from_slice(
+        format!("killed after {}s without finishing\n", limit.as_secs()).as_bytes(),
+    );
+    Ok(Output {
+        status,
+        stdout: stdout.recv_timeout(grace).unwrap_or_default(),
+        stderr: err,
+    })
+}
+
+/// `SIGKILL` to `pid` and all its descendants, found with `ps` (only `pid`
+/// itself when `ps` is not available).
+fn kill_tree(pid: u32) {
+    let mut tree = vec![pid];
+    let listed = Command::new("ps")
+        .args(["-A", "-o", "pid=", "-o", "ppid="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    if let Ok(out) = listed {
+        let pairs: Vec<(u32, u32)> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| {
+                let mut f = l.split_whitespace().map(str::parse::<u32>);
+                Some((f.next()?.ok()?, f.next()?.ok()?))
+            })
+            .collect();
+        let mut i = 0;
+        while i < tree.len() {
+            let parent = tree[i];
+            for &(p, pp) in &pairs {
+                if pp == parent && !tree.contains(&p) {
+                    tree.push(p);
+                }
+            }
+            i += 1;
+        }
+    }
+    for p in tree {
+        // SAFETY: kill(2) on pids we just listed as our descendants.
+        unsafe {
+            libc::kill(p as libc::pid_t, libc::SIGKILL);
         }
     }
 }
@@ -164,6 +266,13 @@ impl GitError {
             GitError::Spawn { .. } => "",
             GitError::Failed { stderr, .. } => stderr,
         }
+    }
+}
+
+fn too_many_files(e: &std::io::Error) -> &'static str {
+    match e.raw_os_error() {
+        Some(libc::EMFILE | libc::ENFILE) => " (too many open files: raise `ulimit -n`)",
+        _ => "",
     }
 }
 
@@ -260,6 +369,41 @@ mod tests {
             .read()
             .unwrap();
         assert_eq!(stored, "true", "the repo's own setting is untouched");
+    }
+
+    #[test]
+    fn timeout_kills_git_and_what_it_started() {
+        let remote = TestRemote::new();
+        let work = remote.work();
+        // A unique sleep to look for afterwards.
+        testutil::git(work, &["config", "alias.hang", "!sleep 2937 && :"]);
+        let started = Instant::now();
+        let err = Git::new(work)
+            .timeout(Duration::from_millis(300))
+            .arg("hang")
+            .run()
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(err.stderr().contains("killed after"), "{err}");
+        let ps = Command::new("ps")
+            .args(["-A", "-o", "command="])
+            .output()
+            .unwrap();
+        let left = String::from_utf8_lossy(&ps.stdout)
+            .lines()
+            .any(|l| l.trim() == "sleep 2937");
+        assert!(!left, "the process git started is still running");
+        // Within the limit nothing changes.
+        let sha = Git::new(work)
+            .timeout(Duration::from_secs(30))
+            .args(["rev-parse", "HEAD"])
+            .read()
+            .unwrap();
+        assert_eq!(sha, remote.sha("main"));
     }
 
     #[test]

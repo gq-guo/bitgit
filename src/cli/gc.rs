@@ -115,8 +115,11 @@ fn collect(paths: &Paths, config: &Config, report: &mut Report) -> Result<()> {
     let specs = specs(&projects, config, &mut report.skipped);
     let upload_pack = common::upload_pack_command()?;
 
-    for id in store_ids(paths) {
+    // Stores in parallel; results merged in id order, as before.
+    let done = common::parallel(&store_ids(paths), |id| {
+        let id = id.clone();
         let store = Store::new(paths, &id);
+        let mut skipped = Vec::new();
         let mut r = RepoReport {
             id: id.clone(),
             store: store.path().to_owned(),
@@ -129,8 +132,13 @@ fn collect(paths: &Paths, config: &Config, report: &mut Report) -> Result<()> {
             templates_rebuilt: Vec::new(),
             error: None,
         };
-        if let Err(e) = gc_store(paths, &store, &specs, &upload_pack, &mut r, report) {
-            report.failures.push(format!("{id}: {}", e.reason));
+        let res = gc_store(paths, &store, &specs, &upload_pack, &mut r, &mut skipped);
+        (r, skipped, res.err())
+    });
+    for (mut r, skipped, err) in done {
+        report.skipped.extend(skipped);
+        if let Some(e) = err {
+            report.failures.push(format!("{}: {}", r.id, e.reason));
             r.error = Some(e.reason);
         }
         report.repos.push(r);
@@ -194,7 +202,7 @@ fn gc_store(
     specs: &BTreeMap<(RepoId, Option<String>), RepoSpec>,
     upload_pack: &str,
     r: &mut RepoReport,
-    report: &mut Report,
+    skipped: &mut Vec<Skip>,
 ) -> Result<()> {
     {
         let _lock = Lock::acquire(store.lock_path(), Mode::Exclusive, DEFAULT_LOCK_TIMEOUT)?;
@@ -229,7 +237,7 @@ fn gc_store(
             continue;
         }
         let Some(spec) = specs.get(&(id.clone(), variant)) else {
-            report.skipped.push(Skip {
+            skipped.push(Skip {
                 path: tpl.dir,
                 reason: "template not rebuilt: no registered project uses it".into(),
             });
@@ -238,7 +246,7 @@ fn gc_store(
         if tpl.rebuild(&common::clone_config(spec, upload_pack), REBUILD_WAIT)? {
             r.templates_rebuilt.push(tpl.dir);
         } else {
-            report.skipped.push(Skip {
+            skipped.push(Skip {
                 path: tpl.dir,
                 reason: format!(
                     "template not rebuilt: still in use after {}s",

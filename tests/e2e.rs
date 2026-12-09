@@ -511,6 +511,68 @@ fn rerun_without_repo_resumes_only_the_tasks_repos() {
 }
 
 #[test]
+fn run_records_every_clone_ready_and_recovers_a_crash_before_that() {
+    let api = TestRemote::new();
+    let web = TestRemote::new();
+    let env = Env::new(api.root());
+    let proj = project(
+        &api.root().join("proj"),
+        &[("api", &api.url(), None), ("web", &web.url(), None)],
+    );
+    env.run(&proj, "T-1");
+    let file = proj.join(".agents/T-1/bitgit-task.json");
+    let m: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    for r in m["repos"].as_array().unwrap() {
+        assert_eq!(r["state"], "ready", "{m}");
+        assert!(r["mode"].is_string(), "{m}");
+        assert!(r["base_sha"].is_string(), "{m}");
+    }
+
+    // Killed after the clones were built, before they were recorded.
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("\"ready\"", "\"pending\"")).unwrap();
+    let marker = proj.join(".agents/T-1/web/kept.txt");
+    std::fs::write(&marker, "x").unwrap();
+    let again = env.run(&proj, "T-1");
+    assert_eq!(again["resumed"], true);
+    assert_eq!(again["repos"].as_array().unwrap().len(), 2, "{again}");
+    assert!(marker.is_file(), "the clone was rebuilt");
+    let m: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    for r in m["repos"].as_array().unwrap() {
+        assert_eq!(r["state"], "ready", "{m}");
+    }
+}
+
+#[test]
+fn run_of_twenty_repos_works_with_few_open_files() {
+    let remotes: Vec<TestRemote> = (0..20).map(|_| TestRemote::new()).collect();
+    let env = Env::new(remotes[0].root());
+    let names: Vec<String> = (0..20).map(|i| format!("r{i:02}")).collect();
+    let urls: Vec<String> = remotes.iter().map(TestRemote::url).collect();
+    let repos: Vec<(&str, &str, Option<&str>)> = names
+        .iter()
+        .zip(&urls)
+        .map(|(n, u)| (n.as_str(), u.as_str(), None))
+        .collect();
+    let proj = project(&remotes[0].root().join("proj"), &repos);
+    // Uncapped (one thread and git per repo at once) this ran out of files.
+    let out = env
+        .cmd_with(
+            "sh",
+            &proj,
+            &["-c", "ulimit -n 64 && exec \"$0\" run T-1 --json", BIN],
+        )
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(!err.contains("open files"), "{err}");
+    assert!(!err.contains("warning"), "{err}");
+    let run: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(run["repos"].as_array().unwrap().len(), 20);
+}
+
+#[test]
 fn resume_and_status_show_the_branch_checked_out() {
     let remote = TestRemote::new();
     let env = Env::new(remote.root());
@@ -683,6 +745,42 @@ fn done_discard_prints_what_is_lost_then_deletes() {
     );
     assert!(!clone.exists());
     assert_eq!(env.archived(), 1);
+}
+
+#[test]
+fn done_blocks_a_commit_left_behind_on_a_detached_head() {
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let proj = project(&remote.root().join("proj"), &[("api", &remote.url(), None)]);
+    let clone = repo_path(&env.run(&proj, "T-1"), "api");
+    git(&clone, &["checkout", "--quiet", "--detach"]);
+    let sha = commit(&clone, "d.txt", "detached work");
+    git(&clone, &["switch", "--quiet", "agent/T-1"]);
+
+    let out = env.out(&proj, &["done", "--task", "T-1"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("would lose work"), "{err}");
+    assert!(
+        err.contains("detached work") && err.contains(&format!("git branch <name> {}", &sha[..12])),
+        "{err}"
+    );
+    assert!(clone.exists());
+    // Not a branch: --push has nothing to push and keeps blocking.
+    assert_eq!(
+        env.out(&proj, &["done", "--task", "T-1", "--push"])
+            .status
+            .code(),
+        Some(1)
+    );
+    assert!(clone.exists());
+
+    let out = env.ok(&proj, &["done", "--task", "T-1", "--discard"]);
+    assert!(
+        out.starts_with("discarding:") && out.contains("detached work"),
+        "{out}"
+    );
+    assert!(!clone.exists());
 }
 
 #[test]
@@ -1400,6 +1498,41 @@ fn init_writes_manifest_once_and_sync_refreshes() {
     } else {
         assert!(out.contains("api: store fetched, no template"), "{out}");
     }
+}
+
+#[test]
+fn sync_fetches_each_store_once_and_reports_in_manifest_order() {
+    let api = TestRemote::new();
+    let web = TestRemote::new();
+    let env = Env::new(api.root());
+    let gone = api.root().join("gone.git").display().to_string();
+    let proj = project(
+        &api.root().join("proj"),
+        &[
+            ("web", &web.url(), None),
+            ("api", &api.url(), None),
+            ("api-again", &api.url(), None),
+            ("gone", &gone, None),
+        ],
+    );
+    let new = api.commit("new.txt", "new\n");
+    let out = env.out(&proj, &["sync"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let lines: Vec<String> = String::from_utf8(out.stdout.clone())
+        .unwrap()
+        .lines()
+        .map(|l| l.split(',').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "web: store created",
+            "api: store created",
+            "api-again: store already synced"
+        ]
+    );
+    assert!(stderr(&out).contains("1 of 4 repos failed to sync"));
+    assert_eq!(env.store(&api).resolve("main").unwrap(), new);
 }
 
 #[test]

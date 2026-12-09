@@ -3,7 +3,7 @@
 //! rewrites to local `TestRemote`s (`url.<path>.insteadOf`), so pushes and
 //! `ls-remote` work offline while bitgit sees real GitHub push URLs. The
 //! real `gh` is never run: PATH is only `<fake bin>`, which links the
-//! programs bitgit starts by name (git, cp, sh) and holds the fake gh unless
+//! programs bitgit starts by name (git, cp, sh; sleep for the fake gh) and holds the fake gh unless
 //! a test leaves it out, wherever the machine keeps its own gh.
 
 use std::os::unix::fs::PermissionsExt;
@@ -19,15 +19,19 @@ const BIN: &str = env!("CARGO_BIN_EXE_bitgit");
 /// `$FAKE_GH_MODES` = `owner/name=mode ...`; mode `ok` (default) creates
 /// pull/1, `exists` fails create and lists pull/7, `two` fails create and
 /// lists pull/3 and pull/4, `fail` fails with a token-bearing URL on
-/// stderr, `listfail` fails `pr list` (and `pr create`).
+/// stderr, `listfail` fails `pr list` (and `pr create`), `slow` is `ok`
+/// after 2 seconds.
 const FAKE_GH: &str = r#"#!/bin/sh
-{ printf 'gh'; for a in "$@"; do printf '\t%s' "$a"; done; printf '\n'; } >> "$FAKE_GH_LOG"
+# One write per line: PR calls run at once.
+line=$(printf 'gh'; for a in "$@"; do printf '\t%s' "$a"; done)
+printf '%s\n' "$line" >> "$FAKE_GH_LOG"
 if [ "$1" = "--version" ]; then echo "gh version 0.0.0 (fake)"; exit 0; fi
 repo=""; prev=""
 for a in "$@"; do [ "$prev" = "--repo" ] && repo="$a"; prev="$a"; done
 mode=ok
 for kv in $FAKE_GH_MODES; do case "$kv" in "$repo="*) mode="${kv#*=}";; esac; done
 case "$1 $2:$mode" in
+  "pr create:slow") sleep 2; echo "https://github.com/$repo/pull/2"; exit 0;;
   "pr create:ok") echo "Creating pull request"; echo "https://github.com/$repo/pull/1"; exit 0;;
   "pr create:exists") printf 'a pull request for branch "x" into branch "main" already exists:\nhttps://github.com/%s/pull/7\n' "$repo" >&2; exit 1;;
   "pr list:exists") echo "[{\"url\":\"https://github.com/$repo/pull/7\"}]"; exit 0;;
@@ -46,7 +50,7 @@ struct Env {
     dir: TestDir,
     home: PathBuf,
     proj: PathBuf,
-    /// Links to `git`, `cp`, `sh` and, unless `gh` is false, the fake `gh`.
+    /// Links to `git`, `cp`, `sh`, `sleep` and, unless `gh` is false, the fake `gh`.
     bin: PathBuf,
     log: PathBuf,
     modes: String,
@@ -62,7 +66,7 @@ impl Env {
         let dir = TestDir::new();
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        for tool in ["git", "cp", "sh"] {
+        for tool in ["git", "cp", "sh", "sleep"] {
             std::os::unix::fs::symlink(on_path(tool), bin.join(tool)).unwrap();
         }
         if gh {
@@ -422,6 +426,53 @@ fn failed_pr_keeps_the_task_and_reports_redacted_stderr() {
     assert_eq!(repo(&json, "api")["pr_state"], "created");
     assert_eq!(repo(&json, "web")["pr_state"], "existing");
     assert!(!env.task_dir("T-3").exists());
+}
+
+#[test]
+fn prs_are_opened_at_once_and_listed_in_manifest_order() {
+    let mut env = Env::new(true, [Some("main"), Some("main")], true);
+    env.ok(&["run", "--task", "T-9"]);
+    env.commit("T-9", "api");
+    env.commit("T-9", "web");
+    // api is listed first but answers last.
+    env.modes = "acme/api=slow".to_owned();
+    let text = env.ok(&["done", "--task", "T-9", "--pr"]);
+    let list: Vec<&str> = text
+        .lines()
+        .skip_while(|l| *l != "pull requests:")
+        .skip(1)
+        .take(2)
+        .collect();
+    assert_eq!(
+        list,
+        [
+            "  api  created  https://github.com/acme/api/pull/2",
+            "  web  created  https://github.com/acme/web/pull/1"
+        ],
+        "{text}"
+    );
+
+    env.ok(&["run", "--task", "T-10"]);
+    env.commit("T-10", "api");
+    env.commit("T-10", "web");
+    env.modes = "acme/api=slow acme/web=slow".to_owned();
+    let started_two = std::time::Instant::now();
+    let json: Value =
+        serde_json::from_str(&env.ok(&["done", "--task", "T-10", "--pr", "--json"])).unwrap();
+    let names: Vec<&str> = json["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["api", "web"], "{json}");
+    // Two 2-second gh calls one after the other would take 4 s.
+    let took = started_two.elapsed();
+    assert!(took < std::time::Duration::from_millis(3500), "{took:?}");
+    assert!(
+        took >= std::time::Duration::from_secs(2),
+        "the slow gh did not run"
+    );
 }
 
 #[test]

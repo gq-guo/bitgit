@@ -311,7 +311,7 @@ templates:
 <h3 id="done-blocks">What stops it <a class="anchor" href="#done-blocks" aria-label="Link to this section">#</a></h3>
 <ul>
   <li>Uncommitted or untracked files.</li>
-  <li>Commits that are not on the remote, on any branch, tag or detached HEAD.</li>
+  <li>Commits that are not on the remote, on any branch, tag or detached HEAD, including commits left behind when you switched away from a detached HEAD or deleted a branch.</li>
   <li>A non-empty stash.</li>
   <li>A rebase, merge, cherry-pick or similar in progress.</li>
   <li>An extra linked worktree.</li>
@@ -326,6 +326,7 @@ templates:
   <tbody>
     <tr><td class="wrap"><code>unpushed commits</code>, hint <code>bitgit done &lt;task&gt; --push (or --pr …)</code></td><td>Only commits are missing on the remote. Run again with <code>--pr</code> or <code>--push</code>.</td></tr>
     <tr><td class="wrap"><code>uncommitted files</code> or <code>stashes</code>, hint mentions <code>--discard</code></td><td>Commit what you want to keep (pop the stash first), then <code>done --push</code>. Use <code>--discard</code> only to throw it away.</td></tr>
+    <tr><td class="wrap"><code>left behind by a checkout (keep with: git branch &lt;name&gt; &lt;sha&gt;)</code></td><td>Commits made on a detached HEAD (or on a deleted branch) that only the reflog still holds. To keep them, run the shown <code>git branch</code> in the clone, then <code>done --push</code>. Use <code>--discard</code> only to throw them away.</td></tr>
     <tr><td class="wrap"><code>--push will not push main: it is this repo's default or base branch</code></td><td>Commits were made on the base branch. Run the hinted <code>git -C … branch -m main &lt;task&gt;-main</code>, then <code>done --push</code> again.</td></tr>
     <tr><td class="wrap"><code>origin already has it and this clone never pushed it; move its commits</code></td><td>A branch with that name belongs to someone else. Rename yours as the hint says, then <code>done --push</code>.</td></tr>
     <tr><td class="wrap"><code>origin already has it and this clone never pushed it; if it is yours to push</code></td><td>You checked out an existing remote branch and committed on it. If it really is yours to update, run the hinted <code>git -C … push origin &lt;branch&gt;</code>, then <code>bitgit done &lt;task&gt;</code>. Do not rename it: that opens a second pull request.</td></tr>
@@ -446,13 +447,14 @@ src</code></pre></div>
 <p>Machine-wide settings live in <code>~/.bitgit/config.toml</code> (inside <code>BITGIT_HOME</code>). The file is optional; these are the defaults:</p>
 <div class="code"><pre class="toml"><code>[freshness]
 ttl = "30s"        # how long a store fetch counts as fresh
+fetch_timeout = "1h"  # a store fetch or first clone still running after this is stopped
 
 [template]
 max_age = "24h"    # run refreshes a template older than this
 
 [update]
 check = true       # daily check for a new release</code></pre></div>
-<p>Durations take a unit: <code>s</code>, <code>m</code>, <code>h</code> or <code>d</code>.</p>
+<p>Durations take a unit: <code>s</code>, <code>m</code>, <code>h</code> or <code>d</code>. <code>fetch_timeout</code> limits each store fetch, including the first clone; a fetch still running then is stopped. While another bitgit is fetching, <code>run</code> waits at most 60 seconds, then goes on with the data it has and prints a warning (<code>--fresh</code> keeps waiting).</p>
 <div class="table-wrap"><table>
   <thead><tr><th>Environment variable</th><th>Effect</th></tr></thead>
   <tbody>

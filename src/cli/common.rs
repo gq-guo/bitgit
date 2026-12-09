@@ -98,6 +98,20 @@ pub fn current_branch(clone: &Path) -> Option<String> {
     if !clone.join(".git").is_dir() {
         return None;
     }
+    // Read HEAD directly (no git process per repo); git decides anything
+    // unusual, e.g. the placeholder HEAD of a reftable repository.
+    if let Ok(head) = std::fs::read_to_string(clone.join(".git/HEAD")) {
+        let head = head.trim_end_matches('\n');
+        match head.strip_prefix("ref: refs/heads/") {
+            Some(b) if b != ".invalid" && !b.is_empty() && !b.contains(['\n', '\r']) => {
+                return Some(b.to_owned());
+            }
+            None if head.len() >= 40 && head.bytes().all(|c| c.is_ascii_hexdigit()) => {
+                return None; // detached
+            }
+            _ => {}
+        }
+    }
     crate::gitx::Git::new(clone)
         .args(["symbolic-ref", "--short", "-q", "HEAD"])
         .read()
@@ -144,6 +158,43 @@ pub fn clone_config(spec: &RepoSpec, upload_pack: &str) -> CloneConfig {
     }
 }
 
+/// At most this many repos are worked on at once (each runs git, often
+/// with ssh, holding pipes and files open): bounds open files and load.
+pub fn max_parallel() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 8))
+}
+
+/// `f` on every item on up to [`max_parallel`] threads; results in input
+/// order.
+pub fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let done: Mutex<Vec<Option<R>>> = Mutex::new(items.iter().map(|_| None).collect());
+    let workers = max_parallel().min(items.len());
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        let r = f(item);
+                        done.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(r);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("worker panicked");
+        }
+    });
+    let done = done.into_inner().unwrap_or_else(|e| e.into_inner());
+    done.into_iter()
+        .map(|r| r.expect("every item was worked on"))
+        .collect()
+}
+
 /// POSIX shell single-quoting.
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -151,7 +202,69 @@ pub fn shell_quote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::shell_quote;
+    use super::{current_branch, max_parallel, parallel, shell_quote};
+    use crate::gitx::testutil::{TestDir, git, isolate};
+
+    /// What `git symbolic-ref --short -q HEAD` says (the old way).
+    fn by_git(dir: &std::path::Path) -> Option<String> {
+        crate::gitx::Git::new(dir)
+            .args(["symbolic-ref", "--short", "-q", "HEAD"])
+            .read()
+            .ok()
+    }
+
+    #[test]
+    fn parallel_keeps_order_and_stays_under_the_cap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (now, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let items: Vec<usize> = (0..40).collect();
+        let out = parallel(&items, |&i| {
+            let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(n, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(5 * (i as u64 % 3)));
+            now.fetch_sub(1, Ordering::SeqCst);
+            i * 2
+        });
+        assert_eq!(out, items.iter().map(|i| i * 2).collect::<Vec<_>>());
+        let peak = peak.into_inner();
+        assert!(peak <= max_parallel() && peak > 1, "peak {peak}");
+        assert!(parallel(&[] as &[u8], |_| 0).is_empty());
+    }
+
+    #[test]
+    fn current_branch_reads_head_like_git() {
+        isolate();
+        let tmp = TestDir::new();
+        for format in ["files", "reftable"] {
+            let dir = tmp.path().join(format);
+            git(
+                tmp.path(),
+                &[
+                    "init",
+                    "-q",
+                    "-b",
+                    "main",
+                    &format!("--ref-format={format}"),
+                    format,
+                ],
+            );
+            git(&dir, &["commit", "-q", "--allow-empty", "-m", "x"]);
+            for step in [
+                vec!["switch", "-q", "-c", "feat/a-ü"],
+                vec!["switch", "-q", "--detach"],
+                vec!["switch", "-q", "-c", "x"],
+                vec!["switch", "-q", "--orphan", "unborn"],
+            ] {
+                git(&dir, &step);
+                assert_eq!(current_branch(&dir), by_git(&dir), "{format} {step:?}");
+            }
+        }
+        assert_eq!(
+            current_branch(&tmp.path().join("files")).as_deref(),
+            Some("unborn")
+        );
+        assert_eq!(current_branch(&tmp.path().join("nope")), None);
+    }
 
     #[test]
     fn shell_quote_round_trips_through_sh() {

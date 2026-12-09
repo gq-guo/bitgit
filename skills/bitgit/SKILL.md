@@ -88,6 +88,7 @@ If `done` refuses, nothing was pushed or deleted. Line 1 says why, the `hint:` l
 |---|---|
 | `bitgit done <task> --push (or --pr ...)` | Only unpushed commits. Rerun with `--pr` or `--push`. |
 | `uncommitted files` or `stashes`, hint mentions `--discard` | If it is task work: commit it (pop the stash first), then `done --push`. If it looks like junk (build output): ask the user. Never `--discard` on your own. |
+| `left behind by a checkout (keep with: git branch <name> <sha>)` | Commits only the reflog holds (made on a detached HEAD, or on a deleted branch). If it is task work: run that `git branch` in the clone, then `done --push`. Otherwise ask the user. |
 | `--push will not push main` (default or base branch), hint `git -C ... branch -m main <task>-main` | Run that rename, then `bitgit done <task> --push`. |
 | `origin has commits on it this clone does not have`, hint `pull --rebase` | Run the hinted `git -C <clone> pull --rebase origin <b>`, resolve conflicts, rerun `done`. If the pull brings nothing, run `bitgit sync` and pull again. |
 | hint `git -C ... push origin <b>, then bitgit done <task>` | The branch already exists on origin and was not pushed from this clone. Confirm it is the branch the user means, then run that push. Do not rename it (that opens a second PR). |

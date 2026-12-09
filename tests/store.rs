@@ -91,6 +91,7 @@ fn branch_patterns_narrow_the_fetch() {
         url: &remote.url(),
         branches: &only,
         seed: None,
+        fetch_timeout: None,
     };
     let err = store.ensure(&origin, DEFAULT_LOCK_TIMEOUT).unwrap_err();
     assert!(err.reason.contains("default branch main"), "{err:?}");
@@ -276,6 +277,95 @@ fn offline_warns_but_forced_refresh_fails() {
     let err = store.refresh(&force).unwrap_err();
     assert!(err.reason.contains("cannot fetch"), "{err:?}");
     assert!(err.hint.contains("fetch --prune origin"), "{err:?}");
+}
+
+/// Replaces the Store's remote `upload-pack` with `script` (run by `sh`);
+/// each connection first appends a line to the returned file.
+fn remote_runs(store: &bitgit::store::Store, script: &str) -> std::path::PathBuf {
+    let count = count_fetches(store);
+    let wrapper = format!("echo x >> '{}'; {script}", count.display());
+    git(
+        store.path(),
+        &["config", "remote.origin.uploadpack", &wrapper],
+    );
+    count
+}
+
+#[test]
+fn waiters_do_not_retry_a_fetch_that_just_failed() {
+    let remote = TestRemote::new();
+    let store = create(&remote, "home", &[], None);
+    let before = store.resolve("main").unwrap();
+    let count = remote_runs(&store, "sleep 1; echo denied >&2; exit 1");
+    age(&store);
+
+    let n = 6;
+    let barrier = Arc::new(Barrier::new(n));
+    let threads: Vec<_> = (0..n)
+        .map(|_| {
+            let (store, barrier) = (store.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                store.refresh(&expired()).unwrap()
+            })
+        })
+        .collect();
+    let outcomes: Vec<Refresh> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(fetches(&count), 1, "one failed fetch, not one per waiter");
+    assert!(
+        outcomes.iter().all(|o| *o == Refresh::Stale),
+        "{outcomes:?}"
+    );
+    assert_eq!(store.resolve("main").unwrap(), before);
+
+    // A later caller tries again (and a forced one always does).
+    assert_eq!(store.refresh(&expired()).unwrap(), Refresh::Stale);
+    assert_eq!(fetches(&count), 2);
+}
+
+#[test]
+fn hanging_remote_is_given_up_on() {
+    let remote = TestRemote::new();
+    let store = create(&remote, "home", &[], None);
+    let before = store.resolve("main").unwrap();
+    // `#`: git appends the repository path to the command.
+    let count = remote_runs(&store, "sleep 30 #");
+    age(&store);
+    let started = std::time::Instant::now();
+    let waiter = |delay: u64, opts: RefreshOpts| {
+        let store = store.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(delay));
+            let r = store.refresh(&opts).unwrap();
+            (r, started.elapsed())
+        })
+    };
+    // Waits for the hung fetch, then reuses its failure.
+    let patient = waiter(300, expired());
+    // Gives up waiting before the fetch does.
+    let impatient = waiter(
+        300,
+        RefreshOpts {
+            lock_timeout: Duration::from_millis(500),
+            ..expired()
+        },
+    );
+    let opts = RefreshOpts {
+        fetch_timeout: Duration::from_secs(3),
+        ..expired()
+    };
+    assert_eq!(store.refresh(&opts).unwrap(), Refresh::Stale);
+    let killed_at = started.elapsed();
+    assert!(killed_at >= Duration::from_secs(3), "{killed_at:?}");
+    let (r, at) = impatient.join().unwrap();
+    assert_eq!(r, Refresh::Stale);
+    assert!(at < killed_at, "impatient waiter took {at:?}");
+    let (r, _) = patient.join().unwrap();
+    assert_eq!(r, Refresh::Stale);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(15), "took {took:?}");
+    assert_eq!(fetches(&count), 1, "nobody retried the hung fetch");
+    assert_eq!(store.resolve("main").unwrap(), before);
 }
 
 #[test]

@@ -300,6 +300,7 @@ fn config_missing_file_gives_defaults() {
     let cfg = Config::load(&Paths::new(tmp.path().join("nope"))).unwrap();
     assert_eq!(cfg, Config::default());
     assert_eq!(cfg.freshness_ttl, Duration::from_secs(30));
+    assert_eq!(cfg.fetch_timeout, Duration::from_secs(3600));
     assert_eq!(cfg.template_max_age, Duration::from_secs(24 * 3600));
     assert_eq!(Config::parse("").unwrap(), Config::default());
 }
@@ -313,6 +314,7 @@ fn config_full() {
         r#"
 [freshness]
 ttl = "5m"
+fetch_timeout = "2h"
 
 [template]
 max_age = "2h"
@@ -327,6 +329,7 @@ fetch = ["main", "release/*"]
     .unwrap();
     let cfg = Config::load(&paths).unwrap();
     assert_eq!(cfg.freshness_ttl, Duration::from_secs(300));
+    assert_eq!(cfg.fetch_timeout, Duration::from_secs(7200));
     assert_eq!(cfg.template_max_age, Duration::from_secs(7200));
     let api = RepoId::parse("github.com-org-api").unwrap();
     assert_eq!(
@@ -366,6 +369,10 @@ fn config_bad_values() {
     for (text, needle) in [
         ("[freshness]\nttl = \"30x\"\n", "freshness.ttl"),
         ("[freshness]\nttl = 30\n", "ttl"),
+        (
+            "[freshness]\nfetch_timeout = \"0s\"\n",
+            "freshness.fetch_timeout",
+        ),
         ("[template]\nmax_age = \"\"\n", "template.max_age"),
         ("[alias]\n\"a/b\" = \"c\"\n", "alias"),
         ("[alias]\n\"a\" = \"b\"\n\"b\" = \"a\"\n", "cycle"),
