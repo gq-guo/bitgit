@@ -3,7 +3,7 @@
 //! git checkout or git is missing. Never fails the build.
 //!
 //! A source archive has no `.git`: packagers building from one can set
-//! `BITGIT_BUILD_COMMIT` (e.g. the tag, `v0.0.2`), used as is when it is
+//! `BITGIT_BUILD_COMMIT` (e.g. the tag, `v0.0.3`), used as is when it is
 //! short and printable. Release builds run in a git checkout and need none.
 
 use std::path::Path;
