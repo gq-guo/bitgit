@@ -123,6 +123,8 @@ pub enum SafetyError {
     Parse { cmd: &'static str, line: String },
     #[error("{0}")]
     Io(#[from] std::io::Error),
+    #[error("git {0} (what is in it is unknown)")]
+    Unreadable(String),
 }
 
 type Result<T> = std::result::Result<T, SafetyError>;
@@ -187,6 +189,7 @@ pub fn push(clone: &Path, branch: &str) -> Result<()> {
     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
     match Git::new(clone)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .own_ssh()
         .args(["push", "--porcelain", "origin", &refspec])
         .run()
     {
@@ -396,8 +399,8 @@ fn uncommitted(clone: &Path, git_dir: &Path, hashing: Hashing) -> Result<Vec<Fil
     for &(tag, _, path) in &entries {
         let status = if tag.is_ascii_lowercase() {
             "assume-unchanged"
-        } else if tag == b'S' && clone.join(path).symlink_metadata().is_ok() {
-            "skip-worktree" // present on disk despite being skipped
+        } else if tag == b'S' && !missing(&clone.join(path)) {
+            "skip-worktree" // present on disk (or cannot tell) despite being skipped
         } else {
             continue;
         };
@@ -428,7 +431,10 @@ fn status(
         status = status.env("GIT_INDEX_FILE", index);
     }
     // -z: paths are raw (no quoting); a rename/copy is followed by its source.
+    // C locale: the warning below is matched in English.
     let out = status
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C")
         .args([
             "-c",
             "core.checkStat=default",
@@ -442,7 +448,19 @@ fn status(
             "--untracked-files=all",
         ])
         .args(pathspec.iter().map(|p| format!(":(literal){p}")))
-        .read()?;
+        .run()?;
+    // git skips a directory it cannot open with only a warning and exit 0:
+    // nothing in it would be reported.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if let Some(w) = stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("warning: could not open directory"))
+    {
+        return Err(SafetyError::Unreadable(format!(
+            "could not open directory{w}"
+        )));
+    }
+    let out = String::from_utf8_lossy(&out.stdout);
     let mut files = Vec::new();
     let mut fields = out.split('\0').filter(|f| !f.is_empty());
     while let Some(entry) = fields.next() {
@@ -462,6 +480,12 @@ fn status(
         });
     }
     Ok(files)
+}
+
+/// Only "not found" is missing; a path that cannot be looked at may exist.
+fn missing(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Splits the work tree for [`status_in_parts`]: the top-level names of
@@ -786,6 +810,7 @@ fn on_remote(clone: &Path, branches: &[&str]) -> Result<RemoteView> {
         let step = crate::progress::step("checking", format!("{name}: {url}"));
         let Ok(out) = Git::new(clone)
             .env("GIT_TERMINAL_PROMPT", "0")
+            .own_ssh()
             .args(["ls-remote", "--", url])
             .args(wanted)
             .read()

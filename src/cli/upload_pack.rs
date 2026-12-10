@@ -27,6 +27,9 @@ pub fn run(args: Args) -> Result<()> {
         Ok(store) => {
             // Store::at checked the path is <home>/stores/<id>.git.
             let home = store.path().parent().and_then(Path::parent);
+            if let Some(h) = home {
+                crate::ssh::enable(h);
+            }
             let config = match home.map(|h| Config::load(&Paths::new(h))) {
                 Some(Ok(config)) => config,
                 Some(Err(e)) => {
@@ -37,7 +40,7 @@ pub fn run(args: Args) -> Result<()> {
             };
             let opts = RefreshOpts {
                 ttl: config.freshness_ttl,
-                fetch_timeout: config.fetch_timeout,
+                fetch_timeout: config.refresh_timeout,
                 ..RefreshOpts::default()
             };
             let result = match store.refresh(&opts) {

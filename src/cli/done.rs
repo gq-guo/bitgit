@@ -18,7 +18,7 @@ use crate::config::{GitRef, ProjectManifest, RepoSpec};
 use crate::diag::{self, redact};
 use crate::error::{Error, HintExt, Result};
 use crate::gitx::Git;
-use crate::manifest::{RepoEntry, Task, TaskId, TaskState};
+use crate::manifest::{self, RepoEntry, Task, TaskId, TaskState};
 use crate::metrics::{self, Kind};
 use crate::paths::Paths;
 use crate::progress;
@@ -26,7 +26,6 @@ use crate::repoid::RepoId;
 use crate::safety::{self, Fix, Hashing, Report};
 use crate::store::{DEFAULT_LOCK_TIMEOUT, RefreshOpts, Store};
 use crate::taskclone;
-use crate::template;
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
@@ -116,10 +115,7 @@ pub fn run(args: Args) -> Result<()> {
     let id =
         TaskId::parse(args.task.get()).hint("task ids are letters, digits, '-', '_' and '.'")?;
     let task = Task::new(&paths, &root, id);
-    let _lock = task.lock(template::LOCK_TIMEOUT).hint(format!(
-        "another bitgit run/done of task {} is active",
-        task.id()
-    ))?;
+    let _lock = common::lock_task(&task)?;
     let Some(m) = task.load()? else {
         return Err(Error::new(
             format!("no task {} in {}", task.id(), root.display()),
@@ -142,16 +138,31 @@ pub fn run(args: Args) -> Result<()> {
     // Each repo's check hashes its whole work tree: run them side by side.
     // Nothing is pushed until every repo is known to be fixable by pushing
     // only branches that may be pushed.
+    // Whatever bitgit did not put in the task directory goes with it.
+    let foreign = foreign_entries(&task.dir(), &m)?;
+    let foreign_detail = (!foreign.is_empty()).then(|| {
+        let mut d = format!(
+            "{}:\n  not made by bitgit ({}):\n",
+            task.dir().display(),
+            foreign.len()
+        );
+        for f in &foreign {
+            let _ = writeln!(d, "    {f}");
+        }
+        d
+    });
     let ctx = (&paths, &project, task.id());
     let mut verdicts = judge_all(&m.repos, ctx, &[]);
     let fixable = verdicts.iter().all(|v| v.safe || v.push_fixes);
-    if push && fixable && verdicts.iter().any(|v| !v.to_push.is_empty()) {
+    // No push when done will stop anyway.
+    if push && fixable && foreign.is_empty() && verdicts.iter().any(|v| !v.to_push.is_empty()) {
         let pushes: Vec<Vec<String>> = verdicts.iter().map(|v| v.to_push.clone()).collect();
         verdicts = judge_all(&m.repos, ctx, &pushes);
     }
     let unsafe_: Vec<&Verdict> = verdicts.iter().filter(|v| !v.safe).collect();
-    if !unsafe_.is_empty() {
-        let detail: String = unsafe_.iter().map(|v| v.detail.as_str()).collect();
+    if !unsafe_.is_empty() || foreign_detail.is_some() {
+        let mut detail: String = unsafe_.iter().map(|v| v.detail.as_str()).collect();
+        detail.push_str(foreign_detail.as_deref().unwrap_or_default());
         if !args.discard {
             for v in &unsafe_ {
                 metrics::record(
@@ -162,8 +173,32 @@ pub fn run(args: Args) -> Result<()> {
                     },
                 );
             }
-            let names: Vec<&str> = unsafe_.iter().map(|v| v.name.as_str()).collect();
-            let hint = if unsafe_.iter().all(|v| v.push_fixes) {
+            let mut names: Vec<&str> = unsafe_.iter().map(|v| v.name.as_str()).collect();
+            if !foreign.is_empty() {
+                names.push(FOREIGN);
+            }
+            // The task directory first: nothing is pushed while it holds them.
+            // --discard only when they are all it would drop: a repo's work
+            // would go with them.
+            let hint = if !foreign.is_empty() {
+                let rerun = match (args.pr, args.push) {
+                    (true, _) => format!("bitgit done {} --pr", task.id()),
+                    (_, true) => format!("bitgit done {} --push", task.id()),
+                    _ => format!("bitgit done {}", task.id()),
+                };
+                let moved = format!(
+                    "move them out of {}, then rerun {rerun}",
+                    common::shell_quote(&task.dir().display().to_string())
+                );
+                if unsafe_.is_empty() {
+                    format!(
+                        "{moved}; to delete them with the task, bitgit done {} --discard",
+                        task.id()
+                    )
+                } else {
+                    moved
+                }
+            } else if unsafe_.iter().all(|v| v.push_fixes) {
                 format!(
                     "bitgit done {} --push (or --pr to open a pull request)",
                     task.id()
@@ -221,9 +256,59 @@ pub fn run(args: Args) -> Result<()> {
         m.state = TaskState::Done;
         Ok(())
     })?;
-    let archived = task.archive()?;
-    taskclone::remove(&task.dir(), &paths.locks_dir())?;
+    // Rename first: killed after this, gc finds the manifest in the trash
+    // and archives it; killed before, the task is still whole.
+    let trash = taskclone::to_trash(&task.dir(), &paths.locks_dir())?
+        .ok_or_else(|| Error::new(format!("{} is gone", task.dir().display()), "bitgit status"))?;
+    let archived = match task.archive_from(&trash.dir.join(manifest::FILE_NAME)) {
+        Ok(a) => a,
+        Err(e) => {
+            trash.restore(&task.dir());
+            return Err(e.into());
+        }
+    };
+    trash.delete()?;
     print_result(&args, task.id(), &prs, Some((&task.dir(), &archived)))
+}
+
+/// How `done` names the task directory's own content in its refusal.
+const FOREIGN: &str = "files not made by bitgit";
+
+/// Entries of the task directory `dir` that bitgit did not make, sorted,
+/// directories with a trailing `/`. bitgit's own: the manifest, each repo's
+/// clone and its `<repo>.tmp` staging directory, `.trash-*` directories and
+/// the manifest's `.bitgit-tmp-*` temp files; also macOS Finder's
+/// `.DS_Store`, which goes with the task.
+fn foreign_entries(dir: &Path, m: &manifest::TaskManifest) -> Result<Vec<String>> {
+    let read = |e: io::Error| {
+        Error::new(
+            format!("cannot read {}: {e}", dir.display()),
+            crate::error::DEFAULT_HINT,
+        )
+    };
+    let is_repo = |n: &str| {
+        m.repos
+            .iter()
+            .any(|r| r.name == n || r.path.file_name().is_some_and(|f| f == n))
+    };
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).map_err(read)? {
+        let e = e.map_err(read)?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        let kind = e.file_type().map_err(read)?;
+        let is_dir = kind.is_dir();
+        let own = name == manifest::FILE_NAME
+            || (kind.is_file() && name == manifest::FINDER_FILE)
+            || is_repo(&name)
+            || (is_dir && name.strip_suffix(".tmp").is_some_and(is_repo))
+            || (is_dir && name.starts_with(".trash-"))
+            || (!is_dir && name.starts_with(manifest::TEMP_PREFIX));
+        if !own {
+            out.push(if is_dir { format!("{name}/") } else { name });
+        }
+    }
+    out.sort();
+    Ok(out)
 }
 
 fn print_result(
@@ -626,8 +711,16 @@ fn judge(
         to_push: Vec::new(),
         fix: None,
     };
-    if e.path.symlink_metadata().is_err() {
-        return v; // never created (pending): nothing to lose
+    // Only "not found" is "never created"; a clone that cannot be looked at
+    // may hold work, so it is unsafe like any other check that fails.
+    match taskclone::present(&e.path) {
+        Ok(false) => return v, // never created (pending): nothing to lose
+        Ok(true) => {}
+        Err(err) => {
+            v.safe = false;
+            v.detail = format!("{}:\n  cannot verify: {}\n", e.path.display(), err.reason);
+            return v;
+        }
     }
     let mut pushed = Vec::new();
     let res = evaluate(e, push, &mut pushed, jobs);
@@ -716,8 +809,8 @@ fn sync_store(e: &RepoEntry, paths: &Paths, pushed: &[String]) {
     }
     let step = progress::step("fetching origin for", &e.name);
     let fetch_timeout = crate::config::Config::load(paths)
-        .map(|c| c.fetch_timeout)
-        .unwrap_or(crate::config::DEFAULT_FETCH_TIMEOUT);
+        .map(|c| c.refresh_timeout)
+        .unwrap_or(crate::config::DEFAULT_REFRESH_TIMEOUT);
     let opts = RefreshOpts {
         ttl: std::time::Duration::ZERO,
         force: true,

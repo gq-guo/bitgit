@@ -195,10 +195,22 @@ fn moved_binary_is_detected_and_fixed() {
     std::fs::create_dir_all(&dir).unwrap();
     let old = dir.join("bitgit");
     std::fs::copy(BIN, &old).unwrap();
-    let out = env
-        .cmd_with(&old, &proj, &["run", "--task", "T-1", "--json"])
-        .output()
-        .unwrap();
+    // Another test thread may fork while the copy is still open for writing
+    // (until its exec closes it): Linux then refuses to run it, briefly.
+    let out = (0..50)
+        .find_map(|_| {
+            match env
+                .cmd_with(&old, &proj, &["run", "--task", "T-1", "--json"])
+                .output()
+            {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    None
+                }
+                res => Some(res.unwrap()),
+            }
+        })
+        .expect("the copied binary stayed busy");
     assert!(out.status.success(), "{}", stderr(&out));
     let clone = proj.join(".agents/T-1/api");
     // The template too, where there is one (copy-on-write volumes only).
@@ -378,5 +390,40 @@ fn old_or_missing_git_fails() {
     assert!(
         f[0]["message"].as_str().unwrap().contains("not usable"),
         "{v}"
+    );
+}
+
+/// A staging `.tmp` whose builder's lock is held is being built; with the
+/// lock free it was left by a killed command, and doctor says gc clears it.
+#[test]
+fn tmp_being_built_is_not_reported_and_an_interrupted_one_says_so() {
+    use bitgit::lock::{Lock, Mode};
+    use bitgit::manifest::{Task, TaskId};
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let proj = project(&remote.root().join("proj"), &[("api", &remote.url())], None);
+    env.run(&proj, "T-1");
+    let tmp = proj.join(".agents/T-1/api.tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let task = Task::new(&env.paths(), &proj, TaskId::parse("T-1").unwrap());
+    let report = || {
+        let (_, v, _) = env.json(&proj, &["doctor", "--json"]);
+        findings(&v, "residue")
+            .into_iter()
+            .find(|f| f["path"] == tmp.to_str().unwrap())
+            .cloned()
+    };
+    let held = Lock::acquire(
+        task.lock_path(),
+        Mode::Exclusive,
+        std::time::Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(report().is_none());
+    drop(held);
+    let f = report().expect("an interrupted .tmp is reported");
+    assert!(
+        f["message"].as_str().unwrap().contains("interrupted") && f["hint"] == "bitgit gc",
+        "{f}"
     );
 }

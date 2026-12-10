@@ -599,3 +599,91 @@ fn gc_and_done_removing_one_trash_dir_both_succeed() {
     taskclone::remove_tree(&p).unwrap();
     taskclone::remove_tree(&p).unwrap();
 }
+
+#[test]
+fn sync_refreshes_a_template_only_when_it_is_behind() {
+    use bitgit::lock::{Lock, Mode};
+    let fx = Fx::new();
+    fx.tpl.ensure(&fx.cfg, DAY).unwrap();
+    let runs = fx.tpl.dir.join("node_modules/runs");
+    let setups = || std::fs::read_to_string(&runs).unwrap().lines().count();
+    let before = setups();
+    // A run copying the template holds its lock shared: no waiting for it.
+    let id = RepoId::from_url(&fx.remote.url()).unwrap();
+    let copying = Lock::acquire(fx.paths.template_lock(&id, None), Mode::Shared, DAY).unwrap();
+    assert_eq!(fx.tpl.refresh_if_behind(&fx.cfg).unwrap(), Ensured::Current);
+    drop(copying);
+    assert_eq!(setups(), before, "setup ran again");
+    assert!(fx.tpl.age().unwrap() < Duration::from_secs(5));
+
+    let new = fx.remote.commit("a/x.txt", "x2\n");
+    fx.update_store();
+    assert_eq!(
+        fx.tpl.refresh_if_behind(&fx.cfg).unwrap(),
+        Ensured::Refreshed
+    );
+    assert_eq!(git(&fx.tpl.dir, &["rev-parse", "HEAD"]), new);
+    assert_eq!(setups(), before + 1);
+}
+
+#[test]
+fn a_template_stamped_in_the_future_is_refreshed() {
+    let fx = Fx::new();
+    fx.tpl.ensure(&fx.cfg, DAY).unwrap();
+    let later = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let stamp = fx.tpl.dir.join(".git/bitgit-template");
+    std::fs::write(&stamp, format!("{later}\n")).unwrap();
+    assert_eq!(fx.tpl.age(), None);
+    assert_eq!(fx.tpl.ensure(&fx.cfg, DAY).unwrap(), Ensured::Refreshed);
+    assert!(fx.tpl.age().unwrap() < Duration::from_secs(5));
+}
+
+/// A path that cannot be looked at (here: its parent has no search
+/// permission) is an error naming it, never "missing": `to_trash` must not
+/// answer "nothing there", `create` must not go on to build it.
+#[test]
+fn a_path_that_cannot_be_looked_at_is_an_error_not_missing() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new();
+    let base = fx.remote.sha("main");
+    let dest = fx.task("api");
+    taskclone::create(&fx.tpl, &fx.cfg, &dest, "agent/T-1", &base, true, false).unwrap();
+    let task = dest.parent().unwrap();
+    let mode = |m| std::fs::set_permissions(task, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o600);
+    let denied = dest
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+    if !denied {
+        mode(0o755);
+        eprintln!("skipping: permissions are not enforced (running as root?)");
+        return;
+    }
+
+    let err = taskclone::to_trash(&dest, &fx.paths.locks_dir())
+        .err()
+        .expect("to_trash must not take an unreadable path for a missing one");
+    assert!(
+        err.reason
+            .contains(&format!("cannot read {}", dest.display())),
+        "{}",
+        err.reason
+    );
+    let web = fx.task("web");
+    let err =
+        taskclone::create(&fx.tpl, &fx.cfg, &web, "agent/T-1", &base, true, false).unwrap_err();
+    assert!(
+        err.reason
+            .contains(&format!("cannot read {}", web.display())),
+        "{}",
+        err.reason
+    );
+
+    mode(0o755);
+    assert!(dest.join("a/x.txt").exists());
+    assert!(!web.exists() && !taskclone::tmp_path(&web).exists());
+}

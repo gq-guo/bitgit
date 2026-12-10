@@ -3,7 +3,8 @@
 //!
 //! Format: `{"version": 1, "projects": ["/abs/root", ...]}`, sorted, unique.
 //! Every read-modify-write holds `locks/projects.lock` and replaces the file
-//! atomically, so concurrent registrations never lose an entry.
+//! atomically, so concurrent registrations never lose an entry. A file that
+//! is not valid JSON reads as empty and is rewritten by the next register.
 
 use std::fs;
 use std::io;
@@ -41,8 +42,18 @@ fn read(path: &Path) -> Result<Vec<PathBuf>, ConfigError> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(ConfigError::io(path)(e)),
     };
-    let f: ProjectsFile =
-        serde_json::from_str(&text).map_err(|e| ConfigError::invalid(path, e.to_string()))?;
+    // Only a cache of known roots (each `run` registers its project again),
+    // so a damaged file is dropped, like fsprobe.json and update.json.
+    let f: ProjectsFile = match serde_json::from_str(&text) {
+        Ok(f) => f,
+        Err(e) => {
+            crate::diag::warn(format!(
+                "{} is damaged ({e}); treating it as empty, the next bitgit run rewrites it",
+                path.display()
+            ));
+            return Ok(Vec::new());
+        }
+    };
     if f.version != VERSION {
         return Err(ConfigError::invalid(
             path,

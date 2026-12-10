@@ -315,6 +315,7 @@ templates:
   <li>非空的 stash。</li>
   <li>进行中的 rebase、merge、cherry-pick 等操作。</li>
   <li>额外的 linked worktree。</li>
+  <li>任务目录里不是 bitgit 放的东西，例如 agent 写在 clone 旁边的笔记。bitgit 自己的是 manifest、各个 clone、它们的 <code>&lt;repo&gt;.tmp</code> 临时目录、<code>.trash-*</code> 目录和 <code>.bitgit-tmp-*</code> 临时文件；Finder 留下的 <code>.DS_Store</code> 也随任务一起删。</li>
 </ul>
 <p>多 repo 的任务要么全过、要么全留：只要一个 repo 没通过，所有 repo 都保留。</p>
 
@@ -332,6 +333,7 @@ templates:
     <tr><td class="wrap"><code>origin already has it and this clone never pushed it; if it is yours to push</code></td><td>你检出了远端已有的分支并在上面提交了。确实该由你更新的话，执行 hint 里的 <code>git -C … push origin &lt;branch&gt;</code>，再 <code>bitgit done &lt;task&gt;</code>。不要改名，改名会开出第二个 PR。</td></tr>
     <tr><td class="wrap"><code>origin has commits on it this clone does not have</code></td><td>接上的分支在远端又有了新提交。执行 hint 里的 <code>git -C … pull --rebase origin &lt;branch&gt;</code>，解决冲突后重跑 <code>done</code>。pull 没拉到东西时，先 <code>bitgit sync</code> 再 pull。</td></tr>
     <tr><td class="wrap"><code>cannot verify: push of … failed</code></td><td>git 拒绝了推送，通常是这期间有人推了同一个分支。rebase 方式 pull 之后重跑 <code>done</code>。</td></tr>
+    <tr><td class="wrap"><code>files not made by bitgit</code>，hint 是 <code>move them out of …</code></td><td>任务目录里、clone 旁边有别的文件或目录。要留的移进某个 clone（并提交）或移出 <code>.agents/</code>，再跑一次 <code>done</code>。它们还在时什么都不推送。<code>--discard</code> 会把它们和任务一起删掉。</td></tr>
     <tr><td class="wrap"><code>could not ask &lt;url&gt; whether it has them</code></td><td>网络或认证问题。用 <code>git ls-remote &lt;push url&gt;</code> 检查后重试。</td></tr>
     <tr><td class="wrap">PR 那一行显示 <code>failed</code></td><td>分支已推送，任务保留。修好 <code>gh</code> 的问题（如 <code>gh auth status</code>）后重跑 <code>done --pr</code>。</td></tr>
   </tbody>
@@ -447,21 +449,24 @@ src</code></pre></div>
 <p>整台机器的设置在 <code>~/.bitgit/config.toml</code>（在 <code>BITGIT_HOME</code> 里）。这个文件可以没有，下面是默认值：</p>
 <div class="code"><pre class="toml"><code>[freshness]
 ttl = "30s"        # how long a store fetch counts as fresh
-fetch_timeout = "1h"  # a store fetch or first clone still running after this is stopped
+fetch_timeout = "1h"  # the first clone of a store still running after this is stopped
+refresh_timeout = "10m"  # the same for a later fetch of a store
 
 [template]
 max_age = "24h"    # run refreshes a template older than this
 
 [update]
 check = true       # daily check for a new release</code></pre></div>
-<p>时长要带单位：<code>s</code>、<code>m</code>、<code>h</code> 或 <code>d</code>。<code>ttl</code> 是 Store 一次拉取在多久内算新鲜；<code>fetch_timeout</code> 是 Store 一次拉取（含首次 clone）的总时限，超时就停掉它；别的 bitgit 正在拉取时，<code>run</code> 最多等 60 秒，然后用现有数据继续并给出警告（<code>--fresh</code> 会一直等）；<code>max_age</code> 是模板超过多久后 <code>run</code> 会刷新它；<code>check</code> 控制每天一次的新版本检查。</p>
+<p>时长要带单位：<code>s</code>、<code>m</code>、<code>h</code> 或 <code>d</code>。<code>ttl</code> 是 Store 一次拉取在多久内算新鲜；<code>fetch_timeout</code> 是首次 clone 一个 Store 的总时限，<code>refresh_timeout</code> 是之后每次拉取的总时限，超时就停掉它（只设了 <code>fetch_timeout</code> 时，它对两者都生效，和以前一样）；别的 bitgit 正在拉取时，<code>run</code> 最多等 60 秒，然后用现有数据继续并给出警告（<code>--fresh</code> 会一直等）；<code>max_age</code> 是模板超过多久后 <code>run</code> 会刷新它；<code>check</code> 控制每天一次的新版本检查。</p>
 <div class="table-wrap"><table>
   <thead><tr><th>环境变量</th><th>作用</th></tr></thead>
   <tbody>
     <tr><td><code>BITGIT_HOME</code></td><td>Store、模板、归档和日志的位置，默认 <code>~/.bitgit</code>。必须和项目在同一个卷上。</td></tr>
     <tr><td><code>BITGIT_NO_UPDATE_CHECK=1</code></td><td>关掉更新检测和提示。</td></tr>
+    <tr><td><code>BITGIT_SSH_MUX=0</code></td><td>关掉下面的 ssh 选项。</td></tr>
   </tbody>
 </table></div>
+<p>远端是 ssh 时，bitgit 自己发起的 fetch、<code>ls-remote</code> 和 push（不包括 agent 在任务里跑的 git）使用 <code>ssh -o BatchMode=yes</code>，并在 60 秒内共用一条连接，socket 放在 <code>BITGIT_HOME/ssh</code>：一个任务里同一主机的多个 repo 只连一次，不再每次调用都握手。<code>BatchMode</code> 让 ssh 不会等一个没人回答的提问，所以带密码的密钥要放进 ssh-agent（<code>ssh-add</code>），主机也要已在 <code>known_hosts</code> 里。你自己设置了 ssh（<code>core.sshCommand</code>、<code>GIT_SSH</code> 或 <code>GIT_SSH_COMMAND</code>）时 bitgit 什么都不加；它不读也不改 <code>~/.ssh/config</code> 和密钥；socket 路径太长时不共用连接。</p>
 
 <h2 id="maintenance">维护 <a class="anchor" href="#maintenance" aria-label="本节链接">#</a></h2>
 
@@ -529,10 +534,14 @@ check = false</code></pre></div>
   <tbody>
     <tr><td class="wrap"><code>no .bitgit.toml in /Users/x or any parent directory</code></td><td>不在项目里。<code>cd</code> 进项目目录，或在那里先跑一次 <code>bitgit init</code>。</td></tr>
     <tr><td class="wrap"><code>no repo named "docs" in .bitgit.toml (repos: api, web)</code></td><td><code>--repo</code> 拼错了，或者这个 repo 还没写进 <code>.bitgit.toml</code>。</td></tr>
+    <tr><td class="wrap"><code>repos "api" and "API" cannot both be in task PROJ-70: …</code></td><td><code>.bitgit.toml</code> 里两个 repo 名会落到同一个目录：只差大小写（macOS 上是同一个目录），或者一个是另一个加 <code>.tmp</code>。改掉其中一个名字；什么都没创建。</td></tr>
+    <tr><td class="wrap"><code>…/.agents/skills is not a bitgit task (it has no bitgit-task.json) and already holds: …</code></td><td><code>.agents/</code> 里已有一个和任务同名、但不是 bitgit 建的目录，例如别的 agent 的项目级 skill。<code>run</code> 什么都不动；换一个任务名。</td></tr>
     <tr><td class="wrap"><code>invalid task id "PROJ 90": only ASCII letters, digits, '-', '_' and '.' are allowed</code></td><td>用票号或简短的 slug。</td></tr>
     <tr><td class="wrap"><code>-b main is this repo's default or base branch; done --push never pushes it</code></td><td>换一个分支名。</td></tr>
     <tr><td class="wrap"><code>no branch testing for --ref testing</code></td><td>给这个 repo 加 <code>refs</code> 别名（<a href="#other-base">见上文</a>），或用 <code>--repo</code> 不带上它。</td></tr>
     <tr><td class="wrap">项目和 <code>BITGIT_HOME</code> 不在同一个卷上</td><td><code>run</code> 会停下；按 hint 执行 <code>export BITGIT_HOME=&lt;项目所在卷&gt;/.bitgit</code>。项目在外接盘、容器挂载、NFS 或 tmpfs 上时会遇到。</td></tr>
+    <tr><td class="wrap"><code>bitgit runs ssh with BatchMode=yes, so ssh cannot ask for a key passphrase ...</code></td><td>ssh 需要问点什么。用 <code>ssh-add</code> 把密钥放进 ssh-agent，或先手动跑一次 <code>ssh -T git@&lt;主机&gt;</code> 接受主机密钥；也可以设 <code>BITGIT_SSH_MUX=0</code> 让 ssh 照常提问。</td></tr>
+    <tr><td class="wrap">警告 <code>… using existing data</code></td><td>bitgit 没拉到远端（或等别的 bitgit 的拉取超过 60 秒），用已有的数据继续了：任务 clone 可能落后。需要最新状态时先 <code>bitgit sync</code>，再 <code>git fetch</code>；仍然失败就按它的报错处理。</td></tr>
     <tr><td class="wrap"><code>git fetch</code> 拿不到几秒前刚推的提交</td><td>本地 Store 30 秒内算新鲜。先 <code>bitgit sync</code>，再 <code>git fetch</code>。</td></tr>
     <tr><td class="wrap"><code>doctor</code> 报 uploadpack 路径失效</td><td>bitgit 二进制挪了位置。执行 <code>bitgit doctor --fix</code>。</td></tr>
   </tbody>
@@ -540,12 +549,25 @@ check = false</code></pre></div>
 
 <h2 id="agents">给 AI agent 用 <a class="anchor" href="#agents" aria-label="本节链接">#</a></h2>
 
-<p>bitgit 自带一个 agent skill：<code>skills/bitgit/SKILL.md</code>，一份 Claude Code 能读的简短操作规程（英文）。装上之后，agent 在任何有 <code>.bitgit.toml</code> 的项目里都会用 <code>bitgit run</code> 开任务，而不是 <code>git worktree add</code> 或重新 clone，最后用 <code>bitgit done</code> 收尾。</p>
-<p>安装方法是把 skill 链接到 Claude Code 的 skills 目录。Homebrew 装的在 <code>$(brew --prefix)/share/bitgit/skills/bitgit</code>；预编译包和源码里在 <code>skills/bitgit</code>：</p>
-<div class="code"><pre class="bash"><code>mkdir -p ~/.claude/skills
-ln -sfn "$(brew --prefix)/share/bitgit/skills/bitgit" ~/.claude/skills/bitgit   # Homebrew
-ln -sfn "$PWD/skills/bitgit" ~/.claude/skills/bitgit                          # 在解压的包或源码目录里执行</code></pre></div>
-<p>其他 agent 也可以把这份文件当作指令给它。skill 要求 agent：</p>
+<p>bitgit 自带一个 agent skill：<code>skills/bitgit/SKILL.md</code>，一份 Agent Skills 格式的简短操作规程（英文），Claude Code、Codex、GitHub Copilot、Cursor、OpenCode、Google Antigravity 都能读。装上之后，agent 在任何有 <code>.bitgit.toml</code> 的项目里都会用 <code>bitgit run</code> 开任务，而不是 <code>git worktree add</code> 或重新 clone，最后用 <code>bitgit done</code> 收尾。</p>
+<p>安装方法是把 skill 链接到你的 agent 会读的 skills 目录。Homebrew 装的在 <code>$(brew --prefix)/share/bitgit/skills/bitgit</code>；预编译包和源码里在 <code>skills/bitgit</code>：</p>
+<div class="code"><pre class="bash"><code>SKILL="$(brew --prefix)/share/bitgit/skills/bitgit"   # Homebrew；在解压的包或源码目录里：SKILL="$PWD/skills/bitgit"
+for d in ~/.claude/skills ~/.agents/skills; do mkdir -p "$d" && ln -sfn "$SKILL" "$d/bitgit"; done   # 只留你的 agent 会读的目录</code></pre></div>
+<div class="table-wrap"><table>
+  <thead><tr><th>Agent</th><th>它自己的 skills 目录</th><th>还会读</th></tr></thead>
+  <tbody>
+    <tr><td>Claude Code</td><td><code>~/.claude/skills/</code></td><td></td></tr>
+    <tr><td>Codex</td><td><code>~/.agents/skills/</code></td><td></td></tr>
+    <tr><td>GitHub Copilot</td><td><code>~/.copilot/skills/</code></td><td><code>~/.agents/skills/</code>（Copilot CLI）</td></tr>
+    <tr><td>Cursor / Grok Build</td><td><code>~/.cursor/skills/</code>；终端版读 <code>~/.grok/skills/</code></td><td><code>~/.agents/skills/</code>、<code>~/.claude/skills/</code></td></tr>
+    <tr><td>OpenCode</td><td><code>~/.config/opencode/skills/</code></td><td><code>~/.agents/skills/</code>、<code>~/.claude/skills/</code></td></tr>
+    <tr><td>Google Antigravity</td><td><code>~/.gemini/config/skills/</code></td><td>Gemini CLI：<code>~/.gemini/skills/</code>、<code>~/.agents/skills/</code></td></tr>
+  </tbody>
+</table></div>
+<p>每个目录链接一次就够，链接的目标都是同一个。链接后新开一个 agent 会话；多数 agent 用 <code>/skills</code> 列出找到的 skill。如果某个 agent 不认链接，删掉链接，改成复制目录（<code>cp -R "$SKILL" ~/.agents/skills/</code>），升级 bitgit 后再复制一次。</p>
+<p>请装在这些用户级目录，不要装在项目里。bitgit 把任务放在 <code>&lt;项目&gt;/.agents/</code> 下，有些 agent 也在这里找项目级 skill（<code>.agents/skills/</code>）。bitgit 不会接管这里不是它建的目录：<code>bitgit run skills</code> 会报 <code>… is not a bitgit task</code> 并退出，<code>.agents/skills/</code> 原样不动；任务换个名字即可。</p>
+<p>不支持 skill 的 agent，可以在它的指令文件（<code>AGENTS.md</code> 之类）里加一行指向同一份文件："在有 <code>.bitgit.toml</code> 的项目里，读 <code>&lt;路径&gt;/skills/bitgit/SKILL.md</code> 并照做。"</p>
+<p>skill 要求 agent：</p>
 <ul>
   <li>只有从当前目录往上找到 <code>.bitgit.toml</code> 才用 bitgit；没有用户同意，不执行 <code>bitgit init</code>。</li>
   <li>用 <code>bitgit run &lt;task&gt; --json</code> 开始，只在返回的每个 repo 的 <code>path</code> 里干活，绝不动项目根目录下用户自己的 clone。</li>

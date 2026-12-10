@@ -38,6 +38,17 @@ impl fmt::Display for CloneMode {
     }
 }
 
+/// Whether `path` exists (a symlink is not followed). Only "not found" is
+/// `false`: a path that cannot be looked at is an error, never "missing",
+/// for callers that delete or judge safety by the answer.
+pub fn present(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display()))?,
+    }
+}
+
 /// `<path>.tmp`, the staging directory next to `path`.
 pub fn tmp_path(path: &Path) -> PathBuf {
     let mut s = OsString::from(path.as_os_str());
@@ -68,14 +79,14 @@ pub fn create(
             DEFAULT_HINT,
         ));
     }
-    if dest.symlink_metadata().is_ok() {
+    if present(dest)? {
         return Err(Error::new(
             format!("task clone {} already exists", dest.display()),
             "bitgit status",
         ));
     }
     let tmp = tmp_path(dest);
-    if tmp.symlink_metadata().is_ok() {
+    if present(&tmp)? {
         std::fs::remove_dir_all(&tmp)
             .with_context(|| format!("cannot remove stale {}", tmp.display()))?;
     }
@@ -195,8 +206,23 @@ fn cow_copy(src: &Path, dst: &Path) -> Result<()> {
 /// way they leave a `.tmp` under construction. If the process cannot be
 /// started, deletes here. A missing `path` is not an error.
 pub fn remove(path: &Path, locks_dir: &Path) -> Result<()> {
-    if path.symlink_metadata().is_err() {
-        return Ok(());
+    match to_trash(path, locks_dir)? {
+        Some(trash) => trash.delete(),
+        None => Ok(()),
+    }
+}
+
+/// A directory renamed to `.trash-*`, with its lock held: see [`remove`].
+pub struct Trash {
+    pub dir: PathBuf,
+    lock: Lock,
+}
+
+/// The first half of [`remove`]: renames `path` to a `.trash-*` next to it,
+/// holding its lock. `None` if `path` is missing.
+pub fn to_trash(path: &Path, locks_dir: &Path) -> Result<Option<Trash>> {
+    if !present(path)? {
+        return Ok(None);
     }
     let parent = path
         .parent()
@@ -218,12 +244,27 @@ pub fn remove(path: &Path, locks_dir: &Path) -> Result<()> {
         let _ = std::fs::remove_file(&lock_path);
     }
     moved?;
-    if spawn_remover(&trash, &lock).is_ok() {
-        return Ok(()); // dropping `lock` closes only our descriptor
+    Ok(Some(Trash { dir: trash, lock }))
+}
+
+impl Trash {
+    /// The second half of [`remove`]: deletes in the background if it can.
+    pub fn delete(self) -> Result<()> {
+        if spawn_remover(&self.dir, &self.lock).is_ok() {
+            return Ok(()); // dropping `lock` closes only our descriptor
+        }
+        remove_tree(&self.dir)?;
+        let _ = std::fs::remove_file(self.lock.path());
+        Ok(())
     }
-    remove_tree(&trash)?;
-    let _ = std::fs::remove_file(&lock_path);
-    Ok(())
+
+    /// Renames it back to `path` (best effort), for a caller that failed
+    /// between [`to_trash`] and [`Trash::delete`].
+    pub fn restore(self, path: &Path) {
+        if std::fs::rename(&self.dir, path).is_ok() {
+            let _ = std::fs::remove_file(self.lock.path());
+        }
+    }
 }
 
 const TRASH_PREFIX: &str = ".trash-";
@@ -289,9 +330,38 @@ pub fn remove_trash(trash: &Path, lock: &Path) -> Result<()> {
             "internal command, run by bitgit done",
         ));
     }
-    remove_tree(trash)?;
+    if let Err(e) = remove_tree(trash) {
+        // Nobody sees our stderr: leave the reason where doctor looks.
+        let left = first_left(trash)
+            .map(|p| format!(", e.g. {}", p.display()))
+            .unwrap_or_default();
+        let _ = std::fs::write(trash.join(FAILED), format!("{}{left}\n", e.reason));
+        return Err(e);
+    }
     let _ = std::fs::remove_file(lock);
     Ok(())
+}
+
+/// The file `bitgit rm-trash` leaves in a trash it could not delete, with
+/// the reason; deleted with the trash.
+const FAILED: &str = "bitgit-delete-failed";
+
+/// Why the background delete of `trash` gave up, if it did.
+pub fn delete_failure(trash: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(trash.join(FAILED)).ok()?;
+    Some(text.trim_end().to_owned())
+}
+
+/// A path still in `dir` after a failed delete: what could not be deleted.
+fn first_left(dir: &Path) -> Option<PathBuf> {
+    let mut p = dir.to_owned();
+    loop {
+        let next = std::fs::read_dir(&p).ok()?.flatten().next()?.path();
+        if !next.symlink_metadata().ok()?.is_dir() {
+            return Some(next);
+        }
+        p = next;
+    }
 }
 
 /// `remove_dir_all`, and if that fails (read-only directories such as a Go

@@ -57,13 +57,20 @@ cargo install --locked --path .
 
 `bitgit --version` shows the installed version and the commit it was built from, e.g. `bitgit 0.0.2 (abc1234 2026-01-01)`; `-dirty` is added when the checkout had uncommitted changes.
 
-For Claude Code: link `skills/bitgit` to `~/.claude/skills/bitgit`, and agents will use bitgit to create tasks in any project that has a `.bitgit.toml`. A Homebrew install keeps it in `$(brew --prefix)/share/bitgit/skills/bitgit`:
+For AI agents: bitgit ships a skill, `skills/bitgit` (a `SKILL.md` in the Agent Skills format). Link it into the skills directory your agent reads, and agents will use bitgit to create tasks in any project that has a `.bitgit.toml`:
+
+| Skills directory | Read by |
+|---|---|
+| `~/.claude/skills/` | Claude Code |
+| `~/.agents/skills/` | Codex, GitHub Copilot CLI, Cursor / Grok Build, OpenCode |
+| `~/.gemini/config/skills/` | Google Antigravity |
 
 ```bash
-mkdir -p ~/.claude/skills
-ln -sfn "$(brew --prefix)/share/bitgit/skills/bitgit" ~/.claude/skills/bitgit   # Homebrew
-ln -sfn "$PWD/skills/bitgit" ~/.claude/skills/bitgit                          # run inside the source checkout
+SKILL="$(brew --prefix)/share/bitgit/skills/bitgit"   # Homebrew; in a package or source checkout: SKILL="$PWD/skills/bitgit"
+for d in ~/.claude/skills ~/.agents/skills; do mkdir -p "$d" && ln -sfn "$SKILL" "$d/bitgit"; done   # keep only the directories your agents read
 ```
+
+[Use with AI agents](https://gq-guo.github.io/bitgit/#agents) lists each agent's own directory and covers agents that have no skills.
 
 Requirements (`bitgit doctor` checks each one):
 
@@ -71,6 +78,7 @@ Requirements (`bitgit doctor` checks each one):
 - `BITGIT_HOME` (default `~/.bitgit`) and the project directory on the same volume.
 - A filesystem with copy-on-write: APFS on macOS, or a Linux filesystem with reflink (tested on btrfs). Without it (e.g. ext4) bitgit still works, but every task gets its own copy of the working tree files `setup` commands are not run, and `doctor` reports `warn`.
 - `done --pr` needs `gh`, logged in.
+- For ssh remotes, bitgit's own fetches and pushes run ssh with `BatchMode=yes` and share one connection for 60 s: a key with a passphrase must be in ssh-agent. `BITGIT_SSH_MUX=0` turns both off; your own `core.sshCommand`, `GIT_SSH` or `GIT_SSH_COMMAND` is left alone.
 
 Run this once after installing:
 

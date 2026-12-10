@@ -27,7 +27,7 @@ pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(600);
 /// A refresh that may fall back to existing data waits no longer than this
 /// for another process's fetch.
 pub const STALE_WAIT: Duration = Duration::from_secs(60);
-pub use crate::config::DEFAULT_FETCH_TIMEOUT;
+pub use crate::config::{DEFAULT_FETCH_TIMEOUT, DEFAULT_REFRESH_TIMEOUT};
 
 const FETCH_MARK: &str = "bitgit-fetched";
 /// mtime = when the last failed refresh fetch gave up.
@@ -73,7 +73,7 @@ impl Default for RefreshOpts {
             ttl: DEFAULT_TTL,
             force: false,
             lock_timeout: DEFAULT_LOCK_TIMEOUT,
-            fetch_timeout: DEFAULT_FETCH_TIMEOUT,
+            fetch_timeout: DEFAULT_REFRESH_TIMEOUT,
         }
     }
 }
@@ -333,6 +333,9 @@ impl Store {
         match fetched {
             Ok(()) => {
                 write_mark(&self.path, FETCH_MARK, started)?;
+                if let Err(e) = repack_if_loose(&self.path, LOOSE_LIMIT) {
+                    diag::warn(format!("cannot repack {}: {}", self.id, e.reason));
+                }
                 Ok(Refresh::Fetched)
             }
             Err(e) if !opts.force && self.has_data() => {
@@ -452,6 +455,7 @@ fn fetch_origin(
     let res = Git::new(dir)
         .args(["fetch", "--prune", "--quiet", "origin"])
         .env("GIT_TERMINAL_PROMPT", "0")
+        .own_ssh()
         .timeout(limit)
         .run()
         .map(drop);
@@ -466,6 +470,35 @@ fn fetch_origin(
         metrics::record(&Paths::new(home), id, kind);
     }
     res
+}
+
+/// Loose objects past which a refresh packs them. Fetches of fewer than
+/// 100 objects arrive loose and the Store never runs `git gc` on its own.
+pub const LOOSE_LIMIT: usize = 1000;
+
+/// What `bitgit gc` does to a Store's packs (`repack -d --geometric=2`,
+/// which also packs and then deletes the loose objects), when there are
+/// more than `limit` loose objects. The caller holds the Store lock.
+/// Returns whether it repacked.
+pub fn repack_if_loose(dir: &Path, limit: usize) -> Result<bool> {
+    let objects = dir.join("objects");
+    let loose: usize = std::fs::read_dir(&objects)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name();
+            n.len() == 2 && n.to_string_lossy().bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .map(|e| std::fs::read_dir(e.path()).map_or(0, |d| d.count()))
+        .sum();
+    if loose <= limit {
+        return Ok(false);
+    }
+    Git::new(dir)
+        .args(["repack", "-q", "--geometric=2", "-d"])
+        .run()?;
+    Ok(true)
 }
 
 /// `full` (`refs/heads/<b>`) is the destination of one of `specs`, the
@@ -518,6 +551,7 @@ fn remote_default_branch(dir: &Path, limit: Duration) -> std::result::Result<Str
     let out = Git::new(dir)
         .args(["ls-remote", "--symref", "origin", "HEAD"])
         .env("GIT_TERMINAL_PROMPT", "0")
+        .own_ssh()
         .timeout(limit)
         .read()
         .map_err(|e| e.to_string())?;

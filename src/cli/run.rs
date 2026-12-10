@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use anyhow::Context;
 use serde::Serialize;
 
 use super::common;
@@ -20,7 +21,7 @@ use crate::paths::Paths;
 use crate::repoid::RepoId;
 use crate::store::{self, DEFAULT_LOCK_TIMEOUT, Origin, RefreshOpts, Store};
 use crate::taskclone::{self, CloneMode};
-use crate::template::{self, Template};
+use crate::template::Template;
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
@@ -84,6 +85,7 @@ struct Ctx<'a> {
 
 pub fn run(args: Args) -> Result<()> {
     // 1. Project, manifest, task id, names, same volume: all before touching disk.
+    common::require_git()?;
     let (paths, config) = common::home()?;
     let (root, project) = common::project(None)?;
     let id =
@@ -103,10 +105,8 @@ pub fn run(args: Args) -> Result<()> {
 
     paths.ensure_dirs()?;
     let task = Task::new(&paths, &root, id);
-    let _lock = task.lock(template::LOCK_TIMEOUT).hint(format!(
-        "another bitgit run/done of task {} is active",
-        task.id()
-    ))?;
+    let _lock = common::lock_task(&task)?;
+    check_not_foreign(&task)?;
     projects::register(&paths, &root)?;
 
     // 2. An existing task keeps its branch and --ref, and without --repo
@@ -164,6 +164,7 @@ pub fn run(args: Args) -> Result<()> {
         wanted.insert(spec.name.clone(), r);
         reconcile(&mut m, spec, &config, &task, &branch)?;
     }
+    check_dirs_apart(&m)?;
 
     let ctx = Ctx {
         paths: &paths,
@@ -309,13 +310,89 @@ fn check_branch(b: &str) -> Result<()> {
     }
 }
 
-/// The repos named by `--repo`, or all of them.
+/// A task directory without a manifest is taken over only when it holds
+/// nothing, or only the manifest's temp file (a first `run` killed while
+/// saving it) and Finder's `.DS_Store`. Anything else is not bitgit's, such as the `.agents/skills/`
+/// other agents keep: `done` would delete it with the task.
+fn check_not_foreign(task: &Task) -> Result<()> {
+    if taskclone::present(&task.manifest_path())? {
+        return Ok(());
+    }
+    let dir = task.dir();
+    let entries = match std::fs::read_dir(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        r => r.with_context(|| format!("cannot read {}", dir.display()))?,
+    };
+    let mut names = Vec::new();
+    for e in entries {
+        let e = e.with_context(|| format!("cannot read {}", dir.display()))?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        let is_file = e.file_type().is_ok_and(|t| t.is_file());
+        if !(is_file && (name.starts_with(manifest::TEMP_PREFIX) || name == manifest::FINDER_FILE))
+        {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        return Ok(());
+    }
+    names.sort();
+    let mut shown = names.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+    if names.len() > 5 {
+        shown.push_str(&format!(" and {} more", names.len() - 5));
+    }
+    Err(Error::new(
+        format!(
+            "{} is not a bitgit task (it has no {}) and already holds: {shown}",
+            dir.display(),
+            manifest::FILE_NAME
+        ),
+        format!("pick another task name, e.g. bitgit run {}-2", task.id()),
+    ))
+}
+
+/// Refuses to build a repo whose directory, or `<name>.tmp` staging
+/// directory, is another repo's in the task: names equal but for case are
+/// one directory on case-insensitive volumes (the default on macOS), and
+/// building `x` first clears `x.tmp`, the clone of a repo named so.
+// shortcut: compares lowercase only, not Unicode normalization (APFS also
+// folds that); upgrade if non-ASCII repo names show up.
+fn check_dirs_apart(m: &TaskManifest) -> Result<()> {
+    for e in m.repos.iter().filter(|e| e.state == RepoState::Pending) {
+        let mine = e.name.to_lowercase();
+        for o in m.repos.iter().filter(|o| o.name != e.name) {
+            let other = o.name.to_lowercase();
+            let why = if other == mine {
+                "names that differ only in case are one directory on macOS".to_owned()
+            } else if other == format!("{mine}.tmp") {
+                format!("{} is where {} is built", o.name, e.name)
+            } else if mine == format!("{other}.tmp") {
+                format!("{} is where {} is built", e.name, o.name)
+            } else {
+                continue;
+            };
+            return Err(Error::new(
+                format!(
+                    "repos {:?} and {:?} cannot both be in task {}: {why}",
+                    e.name, o.name, m.task
+                ),
+                "rename one of them in .bitgit.toml",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The repos named by `--repo` (each once, in first-mention order: two
+/// threads must never build one clone), or all of them.
 fn select(all: &[RepoSpec], names: &[String]) -> Result<Vec<RepoSpec>> {
     if names.is_empty() {
         return Ok(all.to_vec());
     }
+    let mut seen = std::collections::BTreeSet::new();
     names
         .iter()
+        .filter(|n| seen.insert(n.as_str()))
         .map(|n| {
             all.iter().find(|r| &r.name == n).cloned().ok_or_else(|| {
                 let known: Vec<&str> = all.iter().map(|r| r.name.as_str()).collect();
@@ -416,7 +493,7 @@ fn resolve_base(
             ttl: ctx.config.freshness_ttl,
             force: ctx.fresh,
             lock_timeout: DEFAULT_LOCK_TIMEOUT,
-            fetch_timeout: ctx.config.fetch_timeout,
+            fetch_timeout: ctx.config.refresh_timeout,
         })?;
     }
     let default = default_branch(store.path())?;

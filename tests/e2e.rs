@@ -416,6 +416,188 @@ fn run_branch_name_is_used_everywhere_and_kept_on_resume() {
     );
 }
 
+/// A repo named twice by `--repo` is built once: two threads in one
+/// `<dest>.tmp` would delete each other's work.
+#[test]
+fn repeated_repo_flags_build_each_repo_once_in_first_mention_order() {
+    let api = TestRemote::new();
+    let web = TestRemote::new();
+    let env = Env::new(api.root());
+    let proj = project(
+        &api.root().join("proj"),
+        &[("api", &api.url(), None), ("web", &web.url(), None)],
+    );
+    let names = |v: &Value| -> Vec<String> {
+        v["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let run = env.run_args(
+        &proj,
+        &["run", "T-1", "--repo", "api", "--repo", "api", "--json"],
+    );
+    assert_eq!(names(&run), ["api"]);
+    let text = env.ok(
+        &proj,
+        &[
+            "run", "T-2", "--repo", "web", "--repo", "api", "--repo", "web",
+        ],
+    );
+    let listed: Vec<&str> = text
+        .lines()
+        .skip(1)
+        .map(|l| l.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(listed, ["web", "api"], "{text}");
+    let run = env.run_args(
+        &proj,
+        &[
+            "run", "T-3", "--repo", "api", "--repo", "web", "--repo", "api", "--json",
+        ],
+    );
+    assert_eq!(names(&run), ["api", "web"]);
+
+    let (events, _) =
+        bitgit::metrics::read(&env.home.join("logs").join(bitgit::metrics::FILE_NAME)).unwrap();
+    let builds = events
+        .iter()
+        .filter(|e| matches!(e.kind, bitgit::metrics::Kind::Run { .. }))
+        .count();
+    assert_eq!(builds, 5, "one build per (task, repo)");
+    for (task, want) in [("T-1", 1), ("T-2", 2), ("T-3", 2)] {
+        let m = manifest(&proj, task);
+        let repos = m["repos"].as_array().unwrap();
+        assert_eq!(repos.len(), want, "{m}");
+        for r in repos {
+            assert_eq!(r["state"], "ready", "{m}");
+            let dir = PathBuf::from(r["path"].as_str().unwrap());
+            git(&dir, &["fsck", "--no-progress"]);
+            git(&dir, &["diff", "--quiet", "HEAD"]);
+        }
+    }
+}
+
+/// Two repos never share a directory: `api` and `API` are one directory
+/// on macOS, and building `api` first clears `api.tmp`, its staging
+/// directory, which would be the clone of a repo named so.
+#[test]
+fn repos_that_would_share_a_directory_are_refused_before_anything_is_touched() {
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let url = remote.url();
+    let proj = project(
+        &remote.root().join("proj"),
+        &[
+            ("api", &url, None),
+            ("api.tmp", &url, None),
+            ("API", &url, None),
+        ],
+    );
+    let refused = |args: &[&str], names: &str| {
+        let out = env.out(&proj, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let err = stderr(&out);
+        assert!(
+            err.contains(names) && err.contains("cannot both be in task"),
+            "{err}"
+        );
+        assert!(err.contains("rename one of them in .bitgit.toml"), "{err}");
+    };
+
+    refused(
+        &["run", "T-1", "--repo", "api", "--repo", "API"],
+        r#""api" and "API""#,
+    );
+    assert!(!proj.join(".agents/T-1").exists());
+
+    let run = env.run_args(&proj, &["run", "T-2", "--repo", "api.tmp", "--json"]);
+    let work = repo_path(&run, "api.tmp").join("WORK");
+    std::fs::write(&work, "uncommitted").unwrap();
+    refused(&["run", "T-2", "--repo", "api"], r#""api" and "api.tmp""#);
+    assert_eq!(std::fs::read_to_string(&work).unwrap(), "uncommitted");
+    let m = manifest(&proj, "T-2");
+    assert_eq!(m["repos"].as_array().unwrap().len(), 1, "{m}");
+    // Resuming what the task has is unaffected.
+    env.ok(&proj, &["run", "T-2"]);
+}
+
+/// `run` does not take over a directory it did not make: other agents keep
+/// their skills in `.agents/skills/`, and `done` would delete it with the
+/// task. An empty directory, or one holding only the manifest's temp file
+/// (a first `run` killed while saving it), is taken over.
+#[test]
+fn run_refuses_a_directory_that_is_not_a_task() {
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let proj = project(&remote.root().join("proj"), &[("api", &remote.url(), None)]);
+    let skills = proj.join(".agents/skills");
+    std::fs::create_dir_all(skills.join("bitgit")).unwrap();
+    std::fs::write(skills.join("bitgit/SKILL.md"), "skill").unwrap();
+    let listing = |d: &Path| -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    };
+
+    for args in [&["run", "skills"][..], &["run", "skills", "--json"]] {
+        let out = env.out(&proj, args);
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(
+            err.starts_with(&format!(
+                "bitgit: {} is not a bitgit task (it has no bitgit-task.json) and already holds: bitgit\n",
+                skills.display()
+            )),
+            "{err}"
+        );
+        assert!(
+            err.contains("hint: pick another task name, e.g. bitgit run skills-2"),
+            "{err}"
+        );
+    }
+    assert_eq!(listing(&skills), ["bitgit"]);
+    assert_eq!(
+        std::fs::read_to_string(skills.join("bitgit/SKILL.md")).unwrap(),
+        "skill"
+    );
+
+    let many = proj.join(".agents/many");
+    std::fs::create_dir_all(&many).unwrap();
+    for i in 0..7 {
+        std::fs::write(many.join(format!("f{i}")), "x").unwrap();
+    }
+    let err = stderr(&env.out(&proj, &["run", "many"]));
+    assert!(
+        err.contains("already holds: f0, f1, f2, f3, f4 and 2 more"),
+        "{err}"
+    );
+
+    std::fs::create_dir_all(proj.join(".agents/empty")).unwrap();
+    env.ok(&proj, &["run", "empty"]);
+    let finder = proj.join(".agents/finder");
+    std::fs::create_dir_all(&finder).unwrap();
+    std::fs::write(finder.join(".DS_Store"), "x").unwrap();
+    env.ok(&proj, &["run", "finder"]);
+    let mixed = proj.join(".agents/mixed");
+    std::fs::create_dir_all(mixed.join(".idea")).unwrap();
+    std::fs::write(mixed.join(".DS_Store"), "x").unwrap();
+    let err = stderr(&env.out(&proj, &["run", "mixed"]));
+    assert!(err.contains("already holds: .idea\n"), "{err}");
+    let killed = proj.join(".agents/killed");
+    std::fs::create_dir_all(&killed).unwrap();
+    std::fs::write(killed.join(".bitgit-tmp-abc123"), "{").unwrap();
+    env.ok(&proj, &["run", "killed"]);
+    assert!(listing(&killed).contains(&"bitgit-task.json".to_owned()));
+}
+
 #[test]
 fn run_ref_uses_per_repo_aliases_and_fails_before_creating_anything() {
     // The testing baseline is staging in one repo, testing in another.
@@ -841,6 +1023,220 @@ fn done_deletes_nothing_if_any_repo_is_unsafe() {
     assert!(repo_path(&run, "web").exists());
     assert!(proj.join(".agents/T-1/bitgit-task.json").exists());
     assert_eq!(env.archived(), 0);
+}
+
+/// A clone whose path cannot be looked at (here: under a directory without
+/// search permission) is not "never created": done keeps the task and says
+/// why; `--discard` lists it, like any repo it could not verify, then deletes.
+#[test]
+fn done_refuses_a_clone_it_cannot_look_at() {
+    use std::os::unix::fs::PermissionsExt;
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let proj = project(&remote.root().join("proj"), &[("api", &remote.url(), None)]);
+    let clone = repo_path(&env.run(&proj, "T-1"), "api");
+    std::fs::write(clone.join("wip.txt"), "work").unwrap();
+    // The manifest names a path the task dir does not hold, so the manifest
+    // stays readable while the clone cannot be looked at.
+    let locked = remote.root().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    let moved = locked.join("api");
+    std::fs::rename(&clone, &moved).unwrap();
+    let file = proj.join(".agents/T-1/bitgit-task.json");
+    let mut m: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    m["repos"][0]["path"] = moved.to_str().unwrap().into();
+    std::fs::write(&file, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+    let mode = |m| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o600);
+    if moved.symlink_metadata().is_ok() {
+        mode(0o755);
+        eprintln!("skipping: permissions are not enforced (running as root?)");
+        return;
+    }
+
+    let out = env.out(&proj, &["done", "T-1"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.starts_with("bitgit: task T-1: api would lose work; nothing deleted"),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("cannot verify: cannot read {}", moved.display())),
+        "{err}"
+    );
+    assert!(file.exists());
+    assert_eq!(env.archived(), 0);
+
+    let out = env.out(&proj, &["done", "T-1", "--discard"]);
+    mode(0o755);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.starts_with("discarding:\n"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("cannot read {}", moved.display())),
+        "{stdout}"
+    );
+    assert!(!proj.join(".agents/T-1").exists());
+    assert_eq!(env.archived(), 1);
+    // done deletes the task directory only; a clone the manifest placed
+    // elsewhere is left alone.
+    assert_eq!(
+        std::fs::read_to_string(moved.join("wip.txt")).unwrap(),
+        "work"
+    );
+}
+
+/// What sits where nobody can look is not "nothing": `git status` skips a
+/// directory it cannot open with only a warning, and a skip-worktree file
+/// that cannot be looked at may still be there.
+#[test]
+fn done_refuses_work_in_a_directory_it_cannot_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let proj = project(&remote.root().join("proj"), &[("api", &remote.url(), None)]);
+    // Not unwrapped: a done that wrongly deleted the directory must fail on
+    // the assertions below, not here.
+    let set = |d: &Path, m| {
+        let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(m));
+    };
+
+    let clone = repo_path(&env.run(&proj, "T-1"), "api");
+    let secret = clone.join("secret");
+    std::fs::create_dir(&secret).unwrap();
+    std::fs::write(secret.join("notes.txt"), "work").unwrap();
+    set(&secret, 0o000);
+    if std::fs::read_dir(&secret).is_ok() {
+        set(&secret, 0o755);
+        eprintln!("skipping: permissions are not enforced (running as root?)");
+        return;
+    }
+    let out = env.out(&proj, &["done", "T-1"]);
+    set(&secret, 0o755);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("cannot verify: git could not open directory 'secret/'"),
+        "{err}"
+    );
+    assert!(secret.join("notes.txt").exists());
+
+    // A tracked file under an ignored directory: git status does not open
+    // that directory, so only the skip-worktree check can see the edit.
+    let clone = repo_path(&env.run(&proj, "T-2"), "api");
+    let d = clone.join("d");
+    std::fs::create_dir(&d).unwrap();
+    std::fs::write(clone.join(".gitignore"), "d/\n").unwrap();
+    std::fs::write(d.join("f"), "pushed\n").unwrap();
+    git(&clone, &["add", ".gitignore"]);
+    git(&clone, &["add", "-f", "d/f"]);
+    commit(&clone, "g.txt", "d/f");
+    git(&clone, &["push", "--quiet", "-u", "origin", "HEAD"]);
+    git(&clone, &["update-index", "--skip-worktree", "d/f"]);
+    std::fs::write(d.join("f"), "edited\n").unwrap();
+    set(&d, 0o000);
+    let out = env.out(&proj, &["done", "T-2"]);
+    set(&d, 0o755);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("skip-worktree d/f"), "{err}");
+    assert_eq!(std::fs::read_to_string(d.join("f")).unwrap(), "edited\n");
+}
+
+/// What bitgit did not put in the task directory (an agent's notes, a
+/// skills directory) is work `done` would delete: it stops and lists it, and
+/// pushes nothing. bitgit's own leftovers there do not count.
+#[test]
+fn done_stops_at_files_in_the_task_directory_bitgit_did_not_make() {
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let proj = project(&remote.root().join("proj"), &[("api", &remote.url(), None)]);
+
+    // bitgit's own: manifest, clone, <repo>.tmp, .trash-*, manifest temp file.
+    let run = env.run(&proj, "T-1");
+    let dir = PathBuf::from(run["cwd"].as_str().unwrap());
+    std::fs::create_dir(dir.join("api.tmp")).unwrap();
+    std::fs::create_dir(dir.join(".trash-abcdefghijkl")).unwrap();
+    std::fs::write(dir.join(".bitgit-tmp-xyz"), "{").unwrap();
+    std::fs::write(dir.join(".DS_Store"), "finder").unwrap(); // goes with the task
+    env.ok(&proj, &["done", "T-1"]);
+
+    let run = env.run(&proj, "T-2");
+    let dir = PathBuf::from(run["cwd"].as_str().unwrap());
+    let clone = repo_path(&run, "api");
+    std::fs::write(dir.join("notes.md"), "plan").unwrap();
+    std::fs::create_dir_all(dir.join("skills/bitgit")).unwrap();
+    std::fs::write(dir.join("skills/bitgit/SKILL.md"), "skill").unwrap();
+    std::fs::create_dir(dir.join("cache.tmp")).unwrap(); // not a repo's staging dir
+    std::fs::write(dir.join(".DS_Store"), "finder").unwrap(); // not listed
+    let listed = format!(
+        "{}:\n  not made by bitgit (3):\n    cache.tmp/\n    notes.md\n    skills/\n",
+        dir.display()
+    );
+
+    let out = env.out(&proj, &["done", "T-2"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.starts_with(
+            "bitgit: task T-2: files not made by bitgit would lose work; nothing deleted\n"
+        ),
+        "{err}"
+    );
+    assert!(err.contains(&listed), "{err}");
+    let hint = format!(
+        "hint: move them out of '{}', then rerun bitgit done T-2; to delete them with the task, bitgit done T-2 --discard",
+        dir.display()
+    );
+    let hint_line = err.lines().find(|l| l.starts_with("hint: ")).unwrap();
+    assert_eq!(hint_line, hint, "{err}");
+    assert!(dir.join("notes.md").exists());
+    assert_eq!(env.archived(), 1);
+
+    // A commit --push would fix: nothing is pushed while the files are there.
+    commit(&clone, "a.txt", "unpushed");
+    let out = env.out(&proj, &["done", "T-2", "--push"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains(
+            "bitgit: task T-2: api, files not made by bitgit would lose work; nothing deleted\n"
+        ),
+        "{err}"
+    );
+    assert!(
+        err.contains("unpushed commits (1)") && err.contains(&listed),
+        "{err}"
+    );
+    // The repo's commits would go too: no --discard, and --push kept.
+    let hint_line = err.lines().find(|l| l.starts_with("hint: ")).unwrap();
+    assert_eq!(
+        hint_line,
+        format!(
+            "hint: move them out of '{}', then rerun bitgit done T-2 --push",
+            dir.display()
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        git(
+            remote.root(),
+            &["ls-remote", &remote.url(), "refs/heads/agent/T-2"]
+        ),
+        "",
+        "nothing pushed"
+    );
+
+    let out = env.out(&proj, &["done", "T-2", "--discard"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.starts_with("discarding:\n") && stdout.contains(&listed),
+        "{stdout}"
+    );
+    assert!(!dir.exists());
+    assert_eq!(env.archived(), 2);
 }
 
 #[test]
@@ -1714,4 +2110,415 @@ fn concurrent_done_push_of_one_branch_name_pushes_only_one() {
     assert_eq!(git(clone, &["status", "--porcelain"]), "");
     assert!(!clones[won].0.exists());
     assert_eq!(env.archived(), 1);
+}
+
+#[test]
+fn gc_archives_the_manifest_of_a_task_done_left_in_the_trash() {
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let proj = project(&remote.root().join("proj"), &[("api", &remote.url(), None)]);
+    env.run(&proj, "T-1");
+    let agents = proj.join(".agents");
+    // As if `done` was killed right after renaming the task directory away.
+    std::fs::rename(agents.join("T-1"), agents.join(".trash-killedindone")).unwrap();
+    let doctor = env.ok(&proj, &["doctor"]);
+    assert!(doctor.contains(".trash-killedindone"), "{doctor}");
+    env.ok(&proj, &["gc"]);
+    assert_eq!(std::fs::read_dir(&agents).unwrap().count(), 0);
+    let archived: Vec<String> = std::fs::read_dir(env.home.join("archive"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        archived.len() == 1 && archived[0].contains("-T-1-"),
+        "{archived:?}"
+    );
+}
+
+/// A trash directory whose manifest cannot be looked at is kept, not
+/// deleted unarchived; once it can be read, gc archives it as usual.
+#[test]
+fn gc_keeps_a_trashed_task_whose_manifest_it_cannot_look_at() {
+    use std::os::unix::fs::PermissionsExt;
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let proj = project(&remote.root().join("proj"), &[("api", &remote.url(), None)]);
+    env.run(&proj, "T-1");
+    let agents = proj.join(".agents");
+    let trash = agents.join(".trash-killedindone");
+    std::fs::rename(agents.join("T-1"), &trash).unwrap();
+    let mode = |m| {
+        let _ = std::fs::set_permissions(&trash, std::fs::Permissions::from_mode(m));
+    };
+    mode(0o600);
+    if trash.join("bitgit-task.json").symlink_metadata().is_ok() {
+        mode(0o755);
+        eprintln!("skipping: permissions are not enforced (running as root?)");
+        return;
+    }
+
+    let out = env.out(&proj, &["gc", "--json"]);
+    mode(0o755);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let skipped = v["skipped"].as_array().unwrap();
+    assert!(
+        skipped.iter().any(|s| s["path"] == trash.to_str().unwrap()
+            && s["reason"]
+                .as_str()
+                .unwrap()
+                .contains("task manifest not archived: cannot read")),
+        "{v}"
+    );
+    assert!(trash.join("bitgit-task.json").is_file());
+    assert_eq!(env.archived(), 0);
+
+    env.ok(&proj, &["gc"]);
+    assert!(!trash.exists());
+    assert_eq!(env.archived(), 1);
+}
+
+#[test]
+fn done_keeps_the_task_when_its_manifest_cannot_be_archived() {
+    use std::os::unix::fs::PermissionsExt;
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let proj = project(&remote.root().join("proj"), &[("api", &remote.url(), None)]);
+    let clone = repo_path(&env.run(&proj, "T-1"), "api");
+    let archive = env.home.join("archive");
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let out = env.out(&proj, &["done", "--task", "T-1"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(proj.join(".agents/T-1/bitgit-task.json").is_file());
+    assert!(clone.join(".git").is_dir());
+    let left: Vec<_> = std::fs::read_dir(proj.join(".agents")).unwrap().collect();
+    assert_eq!(left.len(), 1, "a .trash-* stayed behind");
+
+    std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o700)).unwrap();
+    env.ok(&proj, &["done", "--task", "T-1"]);
+    assert_eq!(env.archived(), 1);
+    assert!(!proj.join(".agents/T-1").exists());
+}
+
+#[test]
+fn doctor_reports_a_task_directory_without_its_manifest_and_gc_keeps_it() {
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let proj = project(&remote.root().join("proj"), &[("api", &remote.url(), None)]);
+    let clone = repo_path(&env.run(&proj, "T-1"), "api");
+    // What an older bitgit left when killed between archiving and renaming.
+    std::fs::create_dir_all(env.home.join("archive")).unwrap();
+    std::fs::rename(
+        proj.join(".agents/T-1/bitgit-task.json"),
+        env.home.join("archive/old.json"),
+    )
+    .unwrap();
+
+    let out = env.ok(&proj, &["doctor"]);
+    assert!(out.contains("bitgit clones but no manifest"), "{out}");
+    assert!(
+        out.contains(&format!("git -C '{}' status", clone.display())) && out.contains("rm -rf"),
+        "{out}"
+    );
+    let gc: Value = serde_json::from_str(&env.ok(&proj, &["gc", "--json"])).unwrap();
+    assert!(gc["skipped"].to_string().contains("no manifest"), "{gc}");
+    assert!(clone.join(".git").is_dir());
+}
+
+#[test]
+fn doctor_fails_on_an_unreadable_task_manifest_and_says_what_to_do() {
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let proj = project(&remote.root().join("proj"), &[("api", &remote.url(), None)]);
+    let clone = repo_path(&env.run(&proj, "T-1"), "api");
+    let m = proj.join(".agents/T-1/bitgit-task.json");
+    let text = std::fs::read(&m).unwrap();
+    std::fs::write(&m, &text[..100]).unwrap();
+
+    let run = env.out(&proj, &["run", "--task", "T-1"]);
+    assert_eq!(run.status.code(), Some(1));
+    assert!(stderr(&run).contains("bitgit doctor"), "{}", stderr(&run));
+    let out = env.out(&proj, &["doctor"]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("FAIL  residue: task manifest is unreadable"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("git -C '{}' status", clone.display())) && text.contains("rm -rf"),
+        "{text}"
+    );
+    let gc: Value = serde_json::from_str(&env.ok(&proj, &["gc", "--json"])).unwrap();
+    assert!(gc["skipped"].to_string().contains("unreadable"), "{gc}");
+    assert!(clone.join(".git").is_dir());
+}
+
+/// A file the owner cannot delete without root on Linux, so macOS only.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_failed_background_delete_is_explained_by_doctor() {
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let proj = project(&remote.root().join("proj"), &[("api", &remote.url(), None)]);
+    let clone = repo_path(&env.run(&proj, "T-1"), "api");
+    let stuck = clone.join("stuck.txt");
+    std::fs::write(&stuck, "x").unwrap();
+    git(&clone, &["add", "stuck.txt"]);
+    git(&clone, &["commit", "-qm", "stuck"]);
+    git(
+        &clone,
+        &["push", "-q", "origin", "HEAD:refs/heads/agent/T-1"],
+    );
+    let chflags = |flag: &str, path: &Path| {
+        let ok = Command::new("chflags")
+            .arg(flag)
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+    };
+    chflags("uchg", &stuck);
+
+    env.ok(&proj, &["done", "--task", "T-1"]);
+    let trash = || {
+        std::fs::read_dir(proj.join(".agents"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".trash-")
+            })
+    };
+    let t = trash().expect("the immutable file keeps the trash");
+    // Wait for the background deleter to give up.
+    let mut doctor = String::new();
+    for _ in 0..100 {
+        doctor = env.ok(&proj, &["doctor"]);
+        if doctor.contains("did not finish") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        doctor.contains("background delete did not finish: cannot delete")
+            && doctor.contains("stuck.txt"),
+        "{doctor}"
+    );
+    let moved = t.join("api/stuck.txt");
+    chflags("nouchg", &moved);
+    env.ok(&proj, &["gc"]);
+    assert!(trash().is_none());
+    assert!(!env.home.join("locks").read_dir().unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("trash-")
+    }));
+}
+
+#[test]
+fn run_says_so_when_git_is_not_on_path() {
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let proj = project(&remote.root().join("proj"), &[("api", &remote.url(), None)]);
+    let out = env
+        .cmd(&proj, &["run", "--task", "T-1"])
+        .env("PATH", remote.root().join("no-such-dir"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        "bitgit: git is not on PATH\nhint: install git 2.36 or later, or add it to PATH\n"
+    );
+    assert!(!proj.join(".agents").exists());
+}
+
+// ---------------------------------------------------------------------------
+// ssh options for bitgit's own remote calls
+
+/// A fake `ssh` first on PATH: logs its arguments, one line per call, then
+/// runs the remote git command locally.
+fn fake_ssh(dir: &Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("fakebin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = dir.join("ssh.log");
+    let ssh = bin.join("ssh");
+    std::fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nfor last; do :; done\neval \"git ${{last#git-}}\"\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (bin, log)
+}
+
+fn ssh_calls(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Runs `args` with the fake ssh on PATH and `vars` set; returns the calls.
+fn with_fake_ssh(
+    env: &Env,
+    proj: &Path,
+    args: &[&str],
+    bin: &Path,
+    vars: &[(&str, String)],
+) -> Output {
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let mut cmd = env.cmd(proj, args);
+    cmd.env("PATH", path);
+    for (k, v) in vars {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+    out
+}
+
+/// A project in `dir` whose one repo is `remote` behind an ssh URL.
+fn ssh_project(remote: &TestRemote, dir: &Path) -> PathBuf {
+    let url = format!("ssh://git@fake.invalid{}", remote.path().display());
+    project(&dir.join("proj"), &[("api", &url, None)])
+}
+
+#[test]
+fn own_ssh_calls_get_batch_mode_and_connection_reuse() {
+    let remote = TestRemote::new();
+    let (bin, log) = fake_ssh(remote.root());
+    // A short home, so the socket path fits on every platform, and the
+    // project beside it (on Linux /tmp can be another volume than TMPDIR).
+    let tmp = tempfile::Builder::new()
+        .prefix("bg")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let short = tmp.path().canonicalize().unwrap();
+    let env = Env {
+        home: short.join("h"),
+    };
+    let proj = ssh_project(&remote, &short);
+    let out = with_fake_ssh(&env, &proj, &["run", "--task", "T-1", "--json"], &bin, &[]);
+    let clone = repo_path(&serde_json::from_slice(&out.stdout).unwrap(), "api");
+    let sha = commit(&clone, "a.txt", "work");
+    with_fake_ssh(&env, &proj, &["done", "--task", "T-1", "--push"], &bin, &[]);
+    assert_eq!(remote.sha("refs/heads/agent/T-1"), sha);
+
+    let calls = ssh_calls(&log);
+    let sockets = env.home.join("ssh");
+    // Store: ls-remote and fetch; done: ls-remote and push.
+    assert!(calls.len() >= 4, "{calls:#?}");
+    for c in &calls {
+        for opt in [
+            "-o BatchMode=yes".to_owned(),
+            "-o ControlMaster=auto".to_owned(),
+            format!("-o ControlPath={}/%C", sockets.display()),
+            "-o ControlPersist=60s".to_owned(),
+        ] {
+            assert!(c.contains(&opt), "{opt} missing in {c}");
+        }
+    }
+    assert!(calls.iter().any(|c| c.contains("git-receive-pack")));
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&sockets).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
+#[test]
+fn own_ssh_options_step_aside() {
+    let remote = TestRemote::new();
+    let (bin, log) = fake_ssh(remote.root());
+    let fake = bin.join("ssh").display().to_string();
+    let long = remote.root().join("x".repeat(80));
+    // (case, home, variables, BatchMode expected); reuse never.
+    let cases = [
+        ("socket path too long", long.clone(), vec![], true),
+        (
+            "switched off",
+            remote.root().join("h1"),
+            vec![("BITGIT_SSH_MUX", "0".into())],
+            false,
+        ),
+        (
+            "GIT_SSH_COMMAND",
+            remote.root().join("h2"),
+            vec![("GIT_SSH_COMMAND", fake.clone())],
+            false,
+        ),
+        (
+            "GIT_SSH",
+            remote.root().join("h3"),
+            vec![("GIT_SSH", fake.clone())],
+            false,
+        ),
+        (
+            "core.sshCommand",
+            remote.root().join("h4"),
+            vec![
+                ("GIT_CONFIG_COUNT", "1".into()),
+                ("GIT_CONFIG_KEY_0", "core.sshCommand".into()),
+                ("GIT_CONFIG_VALUE_0", fake.clone()),
+            ],
+            false,
+        ),
+    ];
+    let proj = ssh_project(&remote, remote.root());
+    for (case, home, vars, batch) in cases {
+        let _ = std::fs::remove_file(&log);
+        let env = Env { home: home.clone() };
+        with_fake_ssh(&env, &proj, &["run", "--task", "T-1"], &bin, &vars);
+        let calls = ssh_calls(&log);
+        assert!(!calls.is_empty(), "{case}: ssh not called");
+        for c in &calls {
+            assert_eq!(c.contains("BatchMode=yes"), batch, "{case}: {c}");
+            assert!(!c.contains("ControlMaster"), "{case}: {c}");
+        }
+        assert!(!home.join("ssh").exists(), "{case}");
+        std::fs::remove_dir_all(proj.join(".agents")).unwrap();
+    }
+}
+
+#[test]
+fn a_refused_ssh_login_explains_batch_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let remote = TestRemote::new();
+    let bin = remote.root().join("denybin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(
+        bin.join("ssh"),
+        "#!/bin/sh\necho 'git@fake.invalid: Permission denied (publickey).' >&2\nexit 255\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = Env::new(remote.root());
+    let proj = ssh_project(&remote, remote.root());
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let err = |mux: &str| {
+        let out = env
+            .cmd(&proj, &["run", "--task", "T-1"])
+            .env("PATH", &path)
+            .env("BITGIT_SSH_MUX", mux)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        stderr(&out)
+    };
+    let on = err("1");
+    assert!(
+        on.contains("BatchMode=yes") && on.contains("ssh-add") && on.contains("BITGIT_SSH_MUX=0"),
+        "{on}"
+    );
+    assert!(!err("0").contains("BatchMode"));
 }

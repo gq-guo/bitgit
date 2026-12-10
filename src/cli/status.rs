@@ -432,7 +432,7 @@ impl Acc {
 
 fn metrics(paths: &Paths) -> Result<Metrics> {
     let file = metrics::file(paths);
-    let (events, skipped) = metrics::read(&file).hint(format!("check {}", file.display()))?;
+    let (events, skipped) = metrics::read_all(&file).hint(format!("check {}", file.display()))?;
     let mut by_repo: BTreeMap<String, Acc> = BTreeMap::new();
 
     // Disk: Stores first, so hard links into them (clone --local) are not

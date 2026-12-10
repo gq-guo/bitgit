@@ -407,3 +407,39 @@ fn resolves_branch_sha_and_tag_refs() {
         assert!(err.reason.contains("invalid ref"), "{bad}: {err:?}");
     }
 }
+
+fn loose_objects(store: &bitgit::store::Store) -> usize {
+    std::fs::read_dir(store.path().join("objects"))
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_name().len() == 2 && e.file_name() != "..")
+        .map(|e| std::fs::read_dir(e.path()).unwrap().count())
+        .sum()
+}
+
+#[test]
+fn refreshes_pack_loose_objects_once_there_are_many() {
+    let remote = TestRemote::new();
+    let store = create(&remote, "home", &[], None);
+    // Each fetch brings fewer than fetch.unpackLimit (100) objects: loose.
+    let mut most = 0;
+    for round in 0..12 {
+        for i in 0..90 {
+            let f = remote.work().join(format!("r{round}-{i}.txt"));
+            std::fs::write(f, format!("{round} {i}\n")).unwrap();
+        }
+        remote.commit(&format!("r{round}.txt"), "x\n");
+        assert_eq!(store.refresh(&expired()).unwrap(), Refresh::Fetched);
+        most = most.max(loose_objects(&store));
+    }
+    assert!(most > 900, "loose objects never piled up: {most}");
+    assert!(
+        loose_objects(&store) <= bitgit::store::LOOSE_LIMIT,
+        "never repacked"
+    );
+    git(
+        store.path(),
+        &["fsck", "--connectivity-only", "--no-progress"],
+    );
+    assert!(store.resolve("main").is_ok());
+}

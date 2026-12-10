@@ -57,13 +57,20 @@ cargo install --locked --path .
 
 `bitgit --version` 看装的是哪个版本、由哪个提交构建，如 `bitgit 0.0.2 (abc1234 2026-01-01)`；检出有未提交改动时带 `-dirty`。
 
-给 Claude Code 用：把 `skills/bitgit` 链接到 `~/.claude/skills/bitgit`，agent 在有 `.bitgit.toml` 的项目里就会用 bitgit 建任务。Homebrew 装的在 `$(brew --prefix)/share/bitgit/skills/bitgit`：
+给 AI agent 用：bitgit 自带一个 skill，`skills/bitgit`（Agent Skills 格式的 `SKILL.md`）。把它链接到你的 agent 会读的 skills 目录，agent 在有 `.bitgit.toml` 的项目里就会用 bitgit 建任务：
+
+| skills 目录 | 哪些 agent 会读 |
+|---|---|
+| `~/.claude/skills/` | Claude Code |
+| `~/.agents/skills/` | Codex、GitHub Copilot CLI、Cursor / Grok Build、OpenCode |
+| `~/.gemini/config/skills/` | Google Antigravity |
 
 ```bash
-mkdir -p ~/.claude/skills
-ln -sfn "$(brew --prefix)/share/bitgit/skills/bitgit" ~/.claude/skills/bitgit   # Homebrew
-ln -sfn "$PWD/skills/bitgit" ~/.claude/skills/bitgit                          # 源码目录里执行
+SKILL="$(brew --prefix)/share/bitgit/skills/bitgit"   # Homebrew；在解压的包或源码目录里：SKILL="$PWD/skills/bitgit"
+for d in ~/.claude/skills ~/.agents/skills; do mkdir -p "$d" && ln -sfn "$SKILL" "$d/bitgit"; done   # 只留你的 agent 会读的目录
 ```
+
+[给 AI agent 用](https://gq-guo.github.io/bitgit/zh/#agents)列出了每个 agent 自己的目录，以及不支持 skill 的 agent 怎么办。
 
 要求（`bitgit doctor` 会逐项检查）：
 
@@ -71,6 +78,7 @@ ln -sfn "$PWD/skills/bitgit" ~/.claude/skills/bitgit                          # 
 - `BITGIT_HOME`（默认 `~/.bitgit`）和项目目录在同一个卷上。
 - 文件系统支持写时复制：macOS APFS，或 Linux 上支持 reflink 的文件系统（btrfs 实测可用）。不支持时（如 ext4）也能用，但每个任务会多一份工作区文件，`setup` 命令不会执行，`doctor` 报 `warn`。
 - `done --pr` 需要已登录的 `gh`。
+- 远端是 ssh 时，bitgit 自己的 fetch 和 push 用 `BatchMode=yes` 运行 ssh，并在 60 秒内共用一条连接：带密码的密钥要放进 ssh-agent。`BITGIT_SSH_MUX=0` 两者都关；你自己设的 `core.sshCommand`、`GIT_SSH` 或 `GIT_SSH_COMMAND` 不受影响。
 
 装好后跑一次：
 

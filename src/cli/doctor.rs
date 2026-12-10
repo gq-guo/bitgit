@@ -18,6 +18,7 @@ use crate::fsprobe;
 use crate::gitx::Git;
 use crate::manifest::{self, RepoState, TaskManifest};
 use crate::paths::Paths;
+use crate::taskclone;
 use crate::update::{self, State, Version};
 
 #[derive(Debug, clap::Args)]
@@ -453,11 +454,19 @@ fn check_residue(paths: &Paths, projects: &[PathBuf], out: &mut Vec<Finding>) {
     let before = out.len();
     for r in gc::residue(paths, projects) {
         let what = match &r.guard {
-            gc::Guard::Trash(lock) if gc::trash_in_use(lock) => continue, // done's deleter at work
+            gc::Guard::Trash(lock) if gc::lock_held(lock) => continue, // done's deleter at work
+            gc::Guard::Trash(_) => match taskclone::delete_failure(&r.path) {
+                Some(why) => format!("background delete did not finish: {why}"),
+                None => "background delete did not finish (it was killed or the machine shut down)"
+                    .to_owned(),
+            },
+            // Its builder holds this lock from start to finish.
+            gc::Guard::Lock(lock) if gc::lock_held(lock) => continue,
             gc::Guard::Lock(_) => {
-                "leftover staging or temp file (or one a running command is building)"
+                "left by an interrupted bitgit command (nothing is building it): bitgit gc removes it"
+                    .to_owned()
             }
-            _ => "leftover from an interrupted bitgit command",
+            _ => "leftover from an interrupted bitgit command".to_owned(),
         };
         out.push(
             finding("residue", Status::Warn, what)
@@ -485,6 +494,26 @@ fn check_residue(paths: &Paths, projects: &[PathBuf], out: &mut Vec<Finding>) {
                 );
             }
         }
+    }
+    for b in gc::broken_tasks(paths, projects) {
+        // Unreadable: `run` and `done` of that task fail and point here.
+        let status = if b.problem.starts_with("task manifest is unreadable") {
+            Status::Fail
+        } else {
+            Status::Warn
+        };
+        let check: String = b
+            .clones
+            .iter()
+            .map(|c| {
+                let c = common::shell_quote(&c.to_string_lossy());
+                format!("git -C {c} status; git -C {c} log --branches --not --remotes --oneline; ")
+            })
+            .collect();
+        out.push(finding("residue", status, b.problem).at(&b.dir).hint(format!(
+            "no bitgit command can finish this task: check its clones ({check}keep what you need), then rm -rf {}",
+            common::shell_quote(&b.dir.to_string_lossy())
+        )));
     }
     if out.len() == before {
         out.push(finding("residue", Status::Ok, "no leftovers"));

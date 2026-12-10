@@ -79,6 +79,12 @@ done
 for d in 0 0.001 0.002 0.004 0.008 0.016; do
   scenario "done/after-checks/+$d" "$RUN" "'$BG' done T" "*worktree list*" after $d "'$BG' done T || '$BG' run T" "$OKV"
 done
+# killed between renaming the task directory away and archiving its manifest
+# (no git call there): a preloaded link() kills bitgit as it archives
+if [ "$(uname)" = Darwin ]; then pre=DYLD_INSERT_LIBRARIES; lib=$W/killlink.dylib; cc -dynamiclib -o "$lib" "$here/killlink.c"
+else pre=LD_PRELOAD; lib=$W/killlink.so; cc -shared -fPIC -o "$lib" "$here/killlink.c" -ldl; fi
+ARCHIVED="ls \"\$BITGIT_HOME\"/archive | grep -q -- '-T-' && [ ! -e .agents/T ] && ! ls -d .agents/.trash-* 2>/dev/null"
+scenario "done/archive/kill" "$RUN" "$pre='$lib' KILL_LINK_ONCE='$W/kill.once' '$BG' done T" "*never*" before 0 "'$BG' gc" "$ARCHIVED"
 scenario "done/push/TERM" "$WORK" "'$BG' done T --push" "*push --porcelain*" before 0 "'$BG' done T --push" "$SAFE" TERM
 
 # --- gc and sync

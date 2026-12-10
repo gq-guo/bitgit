@@ -66,6 +66,12 @@ pub enum Command {
 /// Internal commands never do either.
 pub fn dispatch(cli: Cli) -> Result<()> {
     let notify = matches!(cli.command, Command::Run(_) | Command::Done(_));
+    // upload-pack takes its home from the Store path instead.
+    if !matches!(cli.command, Command::UploadPack(_))
+        && let Ok(paths) = crate::paths::Paths::from_env()
+    {
+        crate::ssh::enable(paths.home());
+    }
     let result = match cli.command {
         Command::Init(a) => init::run(a),
         Command::Run(a) => run::run(a),

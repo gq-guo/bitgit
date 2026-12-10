@@ -315,6 +315,7 @@ templates:
   <li>A non-empty stash.</li>
   <li>A rebase, merge, cherry-pick or similar in progress.</li>
   <li>An extra linked worktree.</li>
+  <li>Anything in the task directory that bitgit did not put there, such as notes an agent wrote next to the clones. bitgit's own are the manifest, the clones, their <code>&lt;repo&gt;.tmp</code> staging directories, <code>.trash-*</code> directories and <code>.bitgit-tmp-*</code> temp files; Finder's <code>.DS_Store</code> goes with the task too.</li>
 </ul>
 <p>A task with several repos is all or nothing: if one repo does not pass, every repo is kept.</p>
 
@@ -332,6 +333,7 @@ templates:
     <tr><td class="wrap"><code>origin already has it and this clone never pushed it; if it is yours to push</code></td><td>You checked out an existing remote branch and committed on it. If it really is yours to update, run the hinted <code>git -C … push origin &lt;branch&gt;</code>, then <code>bitgit done &lt;task&gt;</code>. Do not rename it: that opens a second pull request.</td></tr>
     <tr><td class="wrap"><code>origin has commits on it this clone does not have</code></td><td>The branch you continued moved on the remote. Run the hinted <code>git -C … pull --rebase origin &lt;branch&gt;</code>, resolve conflicts, run <code>done</code> again. If the pull brings nothing, run <code>bitgit sync</code> and pull again.</td></tr>
     <tr><td class="wrap"><code>cannot verify: push of … failed</code></td><td>git rejected the push, usually because someone pushed to the branch in the meantime. Pull with rebase, then run <code>done</code> again.</td></tr>
+    <tr><td class="wrap"><code>files not made by bitgit</code>, hint <code>move them out of …</code></td><td>Files or directories sit in the task directory next to the clones. Move what you want to keep into a clone (and commit it) or out of <code>.agents/</code>, then run <code>done</code> again. Nothing is pushed while they are there. <code>--discard</code> deletes them with the task.</td></tr>
     <tr><td class="wrap"><code>could not ask &lt;url&gt; whether it has them</code></td><td>Network or authentication problem. Check with <code>git ls-remote &lt;push url&gt;</code> and try again.</td></tr>
     <tr><td class="wrap">a pull request line says <code>failed</code></td><td>Branches were pushed and the task is kept. Fix the <code>gh</code> error (for example <code>gh auth status</code>), then run <code>done --pr</code> again.</td></tr>
   </tbody>
@@ -447,21 +449,24 @@ src</code></pre></div>
 <p>Machine-wide settings live in <code>~/.bitgit/config.toml</code> (inside <code>BITGIT_HOME</code>). The file is optional; these are the defaults:</p>
 <div class="code"><pre class="toml"><code>[freshness]
 ttl = "30s"        # how long a store fetch counts as fresh
-fetch_timeout = "1h"  # a store fetch or first clone still running after this is stopped
+fetch_timeout = "1h"  # the first clone of a store still running after this is stopped
+refresh_timeout = "10m"  # the same for a later fetch of a store
 
 [template]
 max_age = "24h"    # run refreshes a template older than this
 
 [update]
 check = true       # daily check for a new release</code></pre></div>
-<p>Durations take a unit: <code>s</code>, <code>m</code>, <code>h</code> or <code>d</code>. <code>fetch_timeout</code> limits each store fetch, including the first clone; a fetch still running then is stopped. While another bitgit is fetching, <code>run</code> waits at most 60 seconds, then goes on with the data it has and prints a warning (<code>--fresh</code> keeps waiting).</p>
+<p>Durations take a unit: <code>s</code>, <code>m</code>, <code>h</code> or <code>d</code>. <code>fetch_timeout</code> limits the first clone of a store and <code>refresh_timeout</code> each later fetch; one still running then is stopped. If only <code>fetch_timeout</code> is set, it limits both, as before. While another bitgit is fetching, <code>run</code> waits at most 60 seconds, then goes on with the data it has and prints a warning (<code>--fresh</code> keeps waiting).</p>
 <div class="table-wrap"><table>
   <thead><tr><th>Environment variable</th><th>Effect</th></tr></thead>
   <tbody>
     <tr><td><code>BITGIT_HOME</code></td><td>Where stores, templates, archives and logs live. Default <code>~/.bitgit</code>. Must be on the same volume as your projects.</td></tr>
     <tr><td><code>BITGIT_NO_UPDATE_CHECK=1</code></td><td>Turns off the update check and its notice.</td></tr>
+    <tr><td><code>BITGIT_SSH_MUX=0</code></td><td>Turns off the ssh options below.</td></tr>
   </tbody>
 </table></div>
+<p>For an ssh remote, bitgit's own fetches, <code>ls-remote</code> calls and pushes (never the git an agent runs in a task) use <code>ssh -o BatchMode=yes</code> and share one connection for 60 seconds, with its socket in <code>BITGIT_HOME/ssh</code>: a task with several repos on one host connects once instead of once per call. <code>BatchMode</code> means ssh never waits for an answer nobody gives, so a key with a passphrase must be in ssh-agent (<code>ssh-add</code>) and the host must already be in <code>known_hosts</code>. bitgit adds nothing when you set your own ssh (<code>core.sshCommand</code>, <code>GIT_SSH</code> or <code>GIT_SSH_COMMAND</code>), never reads or changes <code>~/.ssh/config</code> or keys, and leaves the shared connection out when the socket path would be too long.</p>
 
 <h2 id="maintenance">Maintenance <a class="anchor" href="#maintenance" aria-label="Link to this section">#</a></h2>
 
@@ -529,10 +534,14 @@ check = false</code></pre></div>
   <tbody>
     <tr><td class="wrap"><code>no .bitgit.toml in /Users/x or any parent directory</code></td><td>You are outside a project. <code>cd</code> into it, or run <code>bitgit init</code> there once.</td></tr>
     <tr><td class="wrap"><code>no repo named "docs" in .bitgit.toml (repos: api, web)</code></td><td>A typo in <code>--repo</code>, or the repo is not in <code>.bitgit.toml</code> yet.</td></tr>
+    <tr><td class="wrap"><code>repos "api" and "API" cannot both be in task PROJ-70: …</code></td><td>Two repo names in <code>.bitgit.toml</code> would share one directory: names that differ only in case (one directory on macOS), or one named like the other plus <code>.tmp</code>. Rename one of them; nothing was created.</td></tr>
+    <tr><td class="wrap"><code>…/.agents/skills is not a bitgit task (it has no bitgit-task.json) and already holds: …</code></td><td>A directory with the task's name exists in <code>.agents/</code> and bitgit did not make it, for example another agent's project skills. <code>run</code> touches nothing; pick another task name.</td></tr>
     <tr><td class="wrap"><code>invalid task id "PROJ 90": only ASCII letters, digits, '-', '_' and '.' are allowed</code></td><td>Use a ticket id or a short slug.</td></tr>
     <tr><td class="wrap"><code>-b main is this repo's default or base branch; done --push never pushes it</code></td><td>Pick another branch name.</td></tr>
     <tr><td class="wrap"><code>no branch testing for --ref testing</code></td><td>Add a <code>refs</code> alias for that repo (<a href="#other-base">see above</a>), or leave the repo out with <code>--repo</code>.</td></tr>
     <tr><td class="wrap">project and <code>BITGIT_HOME</code> on different volumes</td><td><code>run</code> stops; follow the hint, <code>export BITGIT_HOME=&lt;volume of the project&gt;/.bitgit</code>. Projects on external disks, container mounts, NFS or tmpfs run into this.</td></tr>
+    <tr><td class="wrap"><code>bitgit runs ssh with BatchMode=yes, so ssh cannot ask for a key passphrase ...</code></td><td>ssh needed to ask something. Add the key to ssh-agent with <code>ssh-add</code>, or run <code>ssh -T git@&lt;host&gt;</code> once to accept the host key; or set <code>BITGIT_SSH_MUX=0</code> to let ssh ask.</td></tr>
+    <tr><td class="wrap">warning <code>… using existing data</code></td><td>bitgit could not fetch the remote (or another bitgit's fetch took over 60 seconds) and went on with what it already had: the task clone may be behind. When you need the latest state, run <code>bitgit sync</code>, then <code>git fetch</code>; if that fails too, fix what its error names.</td></tr>
     <tr><td class="wrap"><code>git fetch</code> does not show a commit pushed seconds ago</td><td>The local store stays fresh for 30 seconds. Run <code>bitgit sync</code>, then <code>git fetch</code>.</td></tr>
     <tr><td class="wrap"><code>doctor</code> reports broken uploadpack paths</td><td>The bitgit binary moved. Run <code>bitgit doctor --fix</code>.</td></tr>
   </tbody>
@@ -540,12 +549,25 @@ check = false</code></pre></div>
 
 <h2 id="agents">Use with AI agents <a class="anchor" href="#agents" aria-label="Link to this section">#</a></h2>
 
-<p>bitgit ships with an agent skill: <code>skills/bitgit/SKILL.md</code>, a short set of instructions in the format Claude Code reads. With it installed, an agent working in any project that has a <code>.bitgit.toml</code> starts each task with <code>bitgit run</code> instead of <code>git worktree add</code> or a new clone, and finishes with <code>bitgit done</code>.</p>
-<p>Install it by linking the skill into Claude Code's skills directory. A Homebrew install keeps it in <code>$(brew --prefix)/share/bitgit/skills/bitgit</code>; prebuilt packages and the source tree have it in <code>skills/bitgit</code>:</p>
-<div class="code"><pre class="bash"><code>mkdir -p ~/.claude/skills
-ln -sfn "$(brew --prefix)/share/bitgit/skills/bitgit" ~/.claude/skills/bitgit   # Homebrew
-ln -sfn "$PWD/skills/bitgit" ~/.claude/skills/bitgit                          # inside a package or source checkout</code></pre></div>
-<p>Other agents can be given the same file as instructions. What the skill tells an agent to do:</p>
+<p>bitgit ships with an agent skill: <code>skills/bitgit/SKILL.md</code>, a short set of instructions in the Agent Skills format that Claude Code, Codex, GitHub Copilot, Cursor, OpenCode and Google Antigravity all read. With it installed, an agent working in any project that has a <code>.bitgit.toml</code> starts each task with <code>bitgit run</code> instead of <code>git worktree add</code> or a new clone, and finishes with <code>bitgit done</code>.</p>
+<p>Install it by linking the skill into the skills directory your agent reads. A Homebrew install keeps it in <code>$(brew --prefix)/share/bitgit/skills/bitgit</code>; prebuilt packages and the source tree have it in <code>skills/bitgit</code>:</p>
+<div class="code"><pre class="bash"><code>SKILL="$(brew --prefix)/share/bitgit/skills/bitgit"   # Homebrew; in a package or source checkout: SKILL="$PWD/skills/bitgit"
+for d in ~/.claude/skills ~/.agents/skills; do mkdir -p "$d" && ln -sfn "$SKILL" "$d/bitgit"; done   # keep only the directories your agents read</code></pre></div>
+<div class="table-wrap"><table>
+  <thead><tr><th>Agent</th><th>Its own skills directory</th><th>Also reads</th></tr></thead>
+  <tbody>
+    <tr><td>Claude Code</td><td><code>~/.claude/skills/</code></td><td></td></tr>
+    <tr><td>Codex</td><td><code>~/.agents/skills/</code></td><td></td></tr>
+    <tr><td>GitHub Copilot</td><td><code>~/.copilot/skills/</code></td><td><code>~/.agents/skills/</code> (Copilot CLI)</td></tr>
+    <tr><td>Cursor / Grok Build</td><td><code>~/.cursor/skills/</code>; the terminal reads <code>~/.grok/skills/</code></td><td><code>~/.agents/skills/</code>, <code>~/.claude/skills/</code></td></tr>
+    <tr><td>OpenCode</td><td><code>~/.config/opencode/skills/</code></td><td><code>~/.agents/skills/</code>, <code>~/.claude/skills/</code></td></tr>
+    <tr><td>Google Antigravity</td><td><code>~/.gemini/config/skills/</code></td><td>Gemini CLI: <code>~/.gemini/skills/</code>, <code>~/.agents/skills/</code></td></tr>
+  </tbody>
+</table></div>
+<p>One link per directory is enough, and the link target is the same for all of them. Start a new agent session afterwards; most agents list what they found with <code>/skills</code>. If an agent does not pick up a linked skill, remove the link, copy the directory instead (<code>cp -R "$SKILL" ~/.agents/skills/</code>) and copy it again after upgrading bitgit.</p>
+<p>Use these user-level directories, not a project's own. bitgit keeps tasks in <code>&lt;project&gt;/.agents/</code>, where some agents also look for project skills (<code>.agents/skills/</code>). bitgit never takes over a directory there that it did not make: <code>bitgit run skills</code> stops with <code>… is not a bitgit task</code> and leaves <code>.agents/skills/</code> alone; give the task another name.</p>
+<p>An agent that has no skills can be pointed at the same file from its instructions file (<code>AGENTS.md</code> or the like) with one line: "In a project that has a <code>.bitgit.toml</code>, read <code>&lt;path&gt;/skills/bitgit/SKILL.md</code> and follow it."</p>
+<p>What the skill tells an agent to do:</p>
 <ul>
   <li>Use bitgit only when a <code>.bitgit.toml</code> is found from the current directory upwards, and never run <code>bitgit init</code> without the user's agreement.</li>
   <li>Start with <code>bitgit run &lt;task&gt; --json</code> and work only in the <code>path</code> of each repo it returns, never in the user's own clones at the project root.</li>

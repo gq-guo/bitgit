@@ -10,6 +10,12 @@
 //! line, and truncates again on release. Shared holders append a line and
 //! cannot remove it on release, so for shared holders the record is
 //! best-effort: a live process may be listed after it released the lock.
+//! A record that cannot be written (a full disk) is skipped; the lock holds.
+//!
+//! A lock file may be deleted by whoever holds it (`gc` removes those of
+//! finished tasks): acquiring checks that the locked descriptor is still the
+//! file at the path and otherwise opens it again, so two processes never
+//! hold "the same" lock through two different files.
 
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -89,6 +95,26 @@ impl Lock {
     /// Acquires the lock if it is free right now; `Ok(None)` if it is held.
     pub fn try_acquire(path: impl AsRef<Path>, mode: Mode) -> Result<Option<Lock>, LockError> {
         let path = path.as_ref();
+        // `gc` deletes idle lock files while holding them: a lock taken on
+        // a file that is no longer at `path` is not the lock, open it again.
+        loop {
+            match Lock::try_open_and_lock(path, mode)? {
+                Some(lock) if !lock.is_current() => continue,
+                other => return Ok(other),
+            }
+        }
+    }
+
+    /// Whether our descriptor is still the file at our path.
+    fn is_current(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        match (self.file.metadata(), std::fs::metadata(&self.path)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+
+    fn try_open_and_lock(path: &Path, mode: Mode) -> Result<Option<Lock>, LockError> {
         let io_err = |source| LockError::Io {
             path: path.to_owned(),
             source,
@@ -116,7 +142,8 @@ impl Lock {
             path: path.to_owned(),
             mode,
         };
-        lock.record().map_err(io_err)?;
+        // The record is only for diagnostics: a full disk must not stop us.
+        let _ = lock.record();
         Ok(Some(lock))
     }
 
@@ -262,8 +289,14 @@ mod tests {
 
     /// Starts the child holding `path` in `mode`; returns once it holds it.
     fn spawn_holder(path: &Path, mode: Mode) -> Child {
+        spawn_holder_with(path, mode, |_| {})
+    }
+
+    fn spawn_holder_with(path: &Path, mode: Mode, tweak: impl FnOnce(&mut Command)) -> Child {
         testutil::isolate();
-        let mut child = Command::new(std::env::current_exe().unwrap())
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        tweak(&mut cmd);
+        let mut child = cmd
             .args([
                 "--exact",
                 "lock::tests::child_lock_holder",
@@ -309,6 +342,95 @@ mod tests {
         assert!(Lock::try_acquire(&path, Mode::Exclusive).unwrap().is_none());
         drop((s1, s2));
         Lock::acquire(&path, Mode::Exclusive, wait).unwrap();
+    }
+
+    /// No room to write the holder record (a full disk): the lock is
+    /// still taken, only the record is missing.
+    #[test]
+    fn a_holder_record_that_cannot_be_written_does_not_fail_the_lock() {
+        use std::os::unix::process::CommandExt;
+        let tmp = TestDir::new();
+        let path = tmp.path().join("full.lock");
+        let child = spawn_holder_with(&path, Mode::Exclusive, |cmd| {
+            // SAFETY: setrlimit and signal are async-signal-safe.
+            unsafe {
+                cmd.pre_exec(|| {
+                    let zero = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: libc::RLIM_INFINITY,
+                    };
+                    libc::signal(libc::SIGXFSZ, libc::SIG_IGN); // EFBIG instead of a kill
+                    if libc::setrlimit(libc::RLIMIT_FSIZE, &zero) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        });
+        assert!(Lock::try_acquire(&path, Mode::Exclusive).unwrap().is_none());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        kill(child);
+    }
+
+    /// `gc` deleting the lock file while holding it, over and over, never
+    /// lets two holders in at once.
+    #[test]
+    fn deleting_a_held_lock_file_never_admits_two_holders() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        let tmp = TestDir::new();
+        let path = Arc::new(tmp.path().join("task.lock"));
+        let inside = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (taken, deleted) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let (path, inside, stop, taken) =
+                (path.clone(), inside.clone(), stop.clone(), taken.clone());
+            threads.push(std::thread::spawn(move || {
+                while !stop.load(SeqCst) {
+                    // Spin like the deleter: `acquire`'s back-off (up to
+                    // 100 ms per miss) lets a spinning deleter starve it.
+                    let Some(_l) = Lock::try_acquire(&*path, Mode::Exclusive).unwrap() else {
+                        std::thread::yield_now();
+                        continue;
+                    };
+                    assert_eq!(inside.fetch_add(1, SeqCst), 0, "two holders at once");
+                    std::thread::yield_now();
+                    inside.fetch_sub(1, SeqCst);
+                    taken.fetch_add(1, SeqCst);
+                }
+            }));
+        }
+        {
+            let (path, inside, stop, deleted) =
+                (path.clone(), inside.clone(), stop.clone(), deleted.clone());
+            threads.push(std::thread::spawn(move || {
+                while !stop.load(SeqCst) {
+                    std::thread::yield_now();
+                    if let Some(_l) = Lock::try_acquire(&*path, Mode::Exclusive).unwrap() {
+                        assert_eq!(inside.fetch_add(1, SeqCst), 0, "two holders at once");
+                        // Deleting the file ends what this lock protects (a
+                        // newcomer locks a new file), so leave first, as gc
+                        // does nothing after deleting.
+                        inside.fetch_sub(1, SeqCst);
+                        if std::fs::remove_file(&*path).is_ok() {
+                            deleted.fetch_add(1, SeqCst);
+                        }
+                    }
+                }
+            }));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        stop.store(true, SeqCst);
+        for t in threads {
+            t.join().unwrap();
+        }
+        let (t, d) = (taken.load(SeqCst), deleted.load(SeqCst));
+        assert!(
+            t > 20 && d > 20,
+            "too little contention: {t} taken, {d} deleted"
+        );
     }
 
     #[test]

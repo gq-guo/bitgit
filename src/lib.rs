@@ -22,6 +22,7 @@ pub mod fsprobe;
 pub mod manifest;
 pub mod metrics;
 pub mod safety;
+pub mod ssh;
 pub mod store;
 pub mod taskclone;
 pub mod template;

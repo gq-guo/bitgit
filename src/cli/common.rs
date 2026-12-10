@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{self, Config, ProjectManifest, RepoSpec};
 use crate::error::{Error, HintExt, Result};
+use crate::gitx::Git;
 use crate::paths::Paths;
 use crate::repoid::RepoId;
 use crate::template::CloneConfig;
@@ -198,6 +199,41 @@ pub fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
 /// POSIX shell single-quoting.
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Fails with a plain "git is not on PATH" when git cannot be started at
+/// all; otherwise the first git command's failure would read like a fetch
+/// problem.
+pub fn require_git() -> Result<()> {
+    match Git::without_dir().arg("--version").read() {
+        Err(crate::gitx::GitError::Spawn { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Err(Error::new(
+                "git is not on PATH",
+                "install git 2.36 or later, or add it to PATH",
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Takes the task's `run`/`done` lock. Only a timeout means another
+/// command of the task is running; anything else (a full disk) says so.
+pub fn lock_task(task: &crate::manifest::Task) -> Result<crate::lock::Lock> {
+    use crate::lock::LockError;
+    task.lock(crate::template::LOCK_TIMEOUT).map_err(|e| {
+        let hint = match &e {
+            LockError::Timeout { .. } => {
+                format!("another bitgit run/done of task {} is active", task.id())
+            }
+            LockError::Io { source, .. } if source.raw_os_error() == Some(libc::ENOSPC) => {
+                "free some disk space, then retry".to_owned()
+            }
+            LockError::Io { .. } => crate::error::DEFAULT_HINT.to_owned(),
+        };
+        Error::from(e).with_hint(hint)
+    })
 }
 
 #[cfg(test)]

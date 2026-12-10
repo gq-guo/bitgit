@@ -63,6 +63,8 @@ pub enum Ensured {
     Fresh,
     Created,
     Refreshed,
+    /// [`Template::refresh_if_behind`]: already at the Store's tip.
+    Current,
 }
 
 impl Template {
@@ -87,7 +89,9 @@ impl Template {
         self.dir.join(".git").is_dir()
     }
 
-    /// Time since the last create / refresh; `None` if missing or unknown.
+    /// Time since the last create / refresh; `None` if missing, unknown or
+    /// in the future (the clock went back): such a template is refreshed,
+    /// not trusted until the clock catches up.
     pub fn age(&self) -> Option<Duration> {
         let secs: u64 = std::fs::read_to_string(self.dir.join(".git").join(STAMP))
             .ok()?
@@ -97,7 +101,6 @@ impl Template {
         SystemTime::now()
             .duration_since(UNIX_EPOCH + Duration::from_secs(secs))
             .ok()
-            .or(Some(Duration::ZERO))
     }
 
     fn is_fresh(&self, max_age: Duration) -> bool {
@@ -126,6 +129,29 @@ impl Template {
     /// Refreshes (or creates) the template now, regardless of its age.
     pub fn refresh(&self, cfg: &CloneConfig) -> Result<Ensured> {
         self.ensure(cfg, Duration::ZERO)
+    }
+
+    /// `bitgit sync`: refreshes the template only if it is not at the
+    /// Store's tip. If it is, only restamps it, under the shared lock, so
+    /// `run`s copying it are not held up.
+    pub fn refresh_if_behind(&self, cfg: &CloneConfig) -> Result<Ensured> {
+        if self.exists() {
+            let _shared = Lock::acquire(&self.lock, Mode::Shared, LOCK_TIMEOUT)?;
+            if self.exists() && self.at_store_tip() {
+                write_stamp(&self.dir)?;
+                return Ok(Ensured::Current);
+            }
+        }
+        self.refresh(cfg)
+    }
+
+    fn at_store_tip(&self) -> bool {
+        let commit = |dir: &Path| {
+            Git::new(dir)
+                .args(["rev-parse", "-q", "--verify", "HEAD^{commit}"])
+                .read()
+        };
+        matches!((commit(&self.store), commit(&self.dir)), (Ok(a), Ok(b)) if a == b)
     }
 
     /// Rebuilds the template from scratch (`bitgit gc`): a fresh

@@ -474,3 +474,93 @@ fn rm_trash_refuses_what_it_was_not_handed() {
     assert!(!rm(&trash, &locks.join("trash-other.lock")).status.success());
     assert!(trash.exists() && plain.exists());
 }
+
+#[test]
+fn lock_files_of_finished_tasks_are_removed_unless_held() {
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let proj = project(&remote.root().join("proj"), &[("api", &remote.url())], None);
+    env.run(&proj, "T-1");
+    env.run(&proj, "T-2");
+    let ok = env.cmd(&proj, &["done", "--task", "T-2"]).output().unwrap();
+    assert!(ok.status.success(), "{}", stderr(&ok));
+    let paths = env.paths();
+    let task = |id: &str| Task::new(&paths, &proj, TaskId::parse(id).unwrap());
+    let held = task("T-3").lock(Duration::from_secs(5)).unwrap(); // a run starting
+    let locks = || -> BTreeSet<String> {
+        std::fs::read_dir(paths.locks_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("task-"))
+            .collect()
+    };
+    let name = |id: &str| format!("task-{}.lock", task(id).key());
+    assert!(locks().contains(&name("T-2")), "{:?}", locks());
+
+    let out = env.cmd(&proj, &["gc"]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("removed 2 lock file(s) of finished tasks"),
+        "{text}"
+    );
+    let left = locks();
+    assert!(!left.iter().any(|n| n.contains("-T-2.")), "{left:?}");
+    assert!(
+        left.contains(&name("T-1")) && left.contains(&name("T-3")),
+        "{left:?}"
+    );
+    drop(held);
+    // The task still works after its lock files were deleted.
+    env.run(&proj, "T-2");
+}
+
+/// A directory in `.agents/` without a manifest is not a task (other agents
+/// keep `.agents/skills/` there): gc and doctor leave everything in it
+/// alone, even names bitgit uses for its own leftovers and a git clone.
+#[test]
+fn gc_and_doctor_leave_a_directory_that_is_not_a_task_alone() {
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let proj = project(&remote.root().join("proj"), &[("api", &remote.url())], None);
+    env.run(&proj, "T-1"); // registers the project
+    let skills = proj.join(".agents/skills");
+    std::fs::create_dir_all(skills.join("bitgit")).unwrap();
+    std::fs::write(skills.join("bitgit/SKILL.md"), "skill").unwrap();
+    git(
+        remote.root(),
+        &[
+            "clone",
+            "--quiet",
+            &remote.url(),
+            skills.join("repo").to_str().unwrap(),
+        ],
+    );
+    for d in ["cache.tmp", ".trash-mine"] {
+        std::fs::create_dir(skills.join(d)).unwrap();
+        std::fs::write(skills.join(d).join("f"), "x").unwrap();
+    }
+    std::fs::write(skills.join(".bitgit-tmp-x"), "x").unwrap();
+    let names = || {
+        let mut v: Vec<String> = std::fs::read_dir(&skills)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    let before = names();
+
+    let (code, v, err) = env.json(&proj, &["doctor", "--json"]);
+    assert!(code == 0 || code == 1, "{err}");
+    assert!(!v.to_string().contains(".agents/skills"), "{v}");
+    let (code, v, err) = env.json(&proj, &["gc", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!v.to_string().contains(".agents/skills"), "{v}");
+    assert_eq!(names(), before);
+    assert_eq!(
+        std::fs::read_to_string(skills.join("cache.tmp/f")).unwrap(),
+        "x"
+    );
+    fsck(&skills.join("repo"));
+}

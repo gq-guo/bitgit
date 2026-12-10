@@ -51,6 +51,9 @@ pub fn isolate() {
             "GIT_COMMON_DIR",
             "XDG_CONFIG_HOME",
             "BITGIT_UPDATE_URL",
+            "GIT_SSH",
+            "GIT_SSH_COMMAND",
+            "BITGIT_SSH_MUX",
         ];
         // SAFETY: runs once, and every test that starts processes calls this
         // first, so no other thread reads the environment concurrently.

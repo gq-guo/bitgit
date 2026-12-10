@@ -26,6 +26,10 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(30);
 pub const DEFAULT_TEMPLATE_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 /// Long enough for the first clone of a very large repository.
 pub const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(3600);
+/// A refresh fetches only what is new since the last one: even a busy
+/// week of a large repository arrives in a few minutes. Short enough that a
+/// hung remote does not hold the Store (and that `run`) for an hour.
+pub const DEFAULT_REFRESH_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -66,9 +70,13 @@ impl ConfigError {
 pub struct Config {
     /// `[freshness] ttl`: how long a Store fetch stays fresh.
     pub freshness_ttl: Duration,
-    /// `[freshness] fetch_timeout`: a Store fetch (or first clone) still
-    /// running after this is killed.
+    /// `[freshness] fetch_timeout`: the first clone of a Store (its fetch
+    /// and `ls-remote`) still running after this is killed.
     pub fetch_timeout: Duration,
+    /// `[freshness] refresh_timeout`: the same for the fetch of a refresh.
+    /// Unset, it is `fetch_timeout` when that is set (what it meant before
+    /// the two were split), else [`DEFAULT_REFRESH_TIMEOUT`].
+    pub refresh_timeout: Duration,
     /// `[template] max_age`: when `run` refreshes a template.
     pub template_max_age: Duration,
     /// `[alias]`: old repo id → new repo id. Validated, acyclic.
@@ -93,6 +101,7 @@ impl Default for Config {
         Config {
             freshness_ttl: DEFAULT_TTL,
             fetch_timeout: DEFAULT_FETCH_TIMEOUT,
+            refresh_timeout: DEFAULT_REFRESH_TIMEOUT,
             template_max_age: DEFAULT_TEMPLATE_MAX_AGE,
             aliases: BTreeMap::new(),
             repos: BTreeMap::new(),
@@ -124,6 +133,7 @@ struct RawUpdate {
 struct RawFreshness {
     ttl: Option<String>,
     fetch_timeout: Option<String>,
+    refresh_timeout: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -170,8 +180,15 @@ impl Config {
             freshness_ttl: duration("freshness.ttl", raw.freshness.ttl, DEFAULT_TTL)?,
             fetch_timeout: duration(
                 "freshness.fetch_timeout",
-                raw.freshness.fetch_timeout,
+                raw.freshness.fetch_timeout.clone(),
                 DEFAULT_FETCH_TIMEOUT,
+            )?,
+            refresh_timeout: duration(
+                "freshness.refresh_timeout",
+                raw.freshness
+                    .refresh_timeout
+                    .or(raw.freshness.fetch_timeout),
+                DEFAULT_REFRESH_TIMEOUT,
             )?,
             template_max_age: duration(
                 "template.max_age",
@@ -185,6 +202,9 @@ impl Config {
         };
         if cfg.fetch_timeout.is_zero() {
             return Err(bad("freshness.fetch_timeout", "must be more than 0s"));
+        }
+        if cfg.refresh_timeout.is_zero() {
+            return Err(bad("freshness.refresh_timeout", "must be more than 0s"));
         }
         if let Some(url) = &cfg.update_url {
             crate::update::check_url(url).map_err(|why| bad("update.url", why))?;

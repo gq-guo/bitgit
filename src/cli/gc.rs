@@ -145,7 +145,7 @@ fn collect(paths: &Paths, config: &Config, report: &mut Report) -> Result<()> {
     }
 
     for res in residue(paths, &projects) {
-        match clean(&res) {
+        match clean(paths, &res) {
             Ok(None) => report.removed.push(res.path),
             Ok(Some(reason)) => report.skipped.push(Skip {
                 path: res.path,
@@ -155,6 +155,13 @@ fn collect(paths: &Paths, config: &Config, report: &mut Report) -> Result<()> {
                 .failures
                 .push(format!("{}: {}", res.path.display(), e.reason)),
         }
+    }
+    report.removed.extend(task_locks(paths, &projects));
+    for b in broken_tasks(paths, &projects) {
+        report.skipped.push(Skip {
+            path: b.dir,
+            reason: format!("{}; not deleted, see bitgit doctor", b.problem),
+        });
     }
     Ok(())
 }
@@ -345,6 +352,11 @@ pub(super) fn residue(paths: &Paths, projects: &[PathBuf]) -> Vec<Residue> {
                 continue;
             };
             let task = Task::new(paths, root, id);
+            // Without a manifest it is not a task (other agents keep
+            // `.agents/skills/` here): nothing in it is bitgit's.
+            if !taskclone::present(&task.manifest_path()).unwrap_or(false) {
+                continue;
+            }
             // A repo may itself be named `x.tmp`; never take it for staging.
             let repos: Vec<String> = TaskManifest::load(&task.manifest_path())
                 .map(|m| m.repos.into_iter().map(|r| r.name).collect())
@@ -353,7 +365,7 @@ pub(super) fn residue(paths: &Paths, projects: &[PathBuf]) -> Vec<Residue> {
                 let staging = f.is_dir
                     && (f.name.starts_with(".trash-")
                         || (f.name.ends_with(".tmp") && !repos.contains(&f.name)));
-                if staging || (!f.is_dir && f.name.starts_with(".bitgit-tmp-")) {
+                if staging || (!f.is_dir && f.name.starts_with(manifest::TEMP_PREFIX)) {
                     push(f.path, Guard::Lock(task.lock_path()));
                 }
             }
@@ -362,13 +374,111 @@ pub(super) fn residue(paths: &Paths, projects: &[PathBuf]) -> Vec<Residue> {
     out
 }
 
+/// Deletes the lock files (`task-<key>.lock`, `task-<key>.manifest.lock`)
+/// of tasks no registered project has a directory for, each while holding
+/// it: [`Lock`] re-opens a lock whose file was deleted, so a waiter never
+/// ends up holding the deleted file. A held one is left alone.
+fn task_locks(paths: &Paths, projects: &[PathBuf]) -> Vec<PathBuf> {
+    let live: std::collections::BTreeSet<String> = projects
+        .iter()
+        .flat_map(|root| {
+            entries(&root.join(manifest::AGENTS_DIR))
+                .into_iter()
+                .filter(|e| e.is_dir)
+                .filter_map(|e| TaskId::parse(&e.name).ok())
+                .map(move |id| Task::new(paths, root, id).key())
+        })
+        .collect();
+    let mut out = Vec::new();
+    for e in entries(&paths.locks_dir()) {
+        let Some(key) = e.name.strip_prefix("task-").and_then(|n| {
+            n.strip_suffix(".manifest.lock")
+                .or_else(|| n.strip_suffix(".lock"))
+        }) else {
+            continue;
+        };
+        if e.is_dir || live.contains(key) {
+            continue;
+        }
+        // `_held` lives through the whole chain: deleted while held.
+        if let Ok(Some(_held)) = Lock::try_acquire(&e.path, Mode::Exclusive)
+            && std::fs::remove_file(&e.path).is_ok()
+        {
+            out.push(e.path);
+        }
+    }
+    out
+}
+
+/// A task directory whose manifest is missing or unreadable: no bitgit
+/// command can finish or delete it. Reported, never deleted automatically.
+pub(super) struct Broken {
+    pub dir: PathBuf,
+    pub problem: String,
+    /// Its git clones, for the person checking them before deleting.
+    pub clones: Vec<PathBuf>,
+}
+
+/// Task directories of the given projects that [`Broken`] describes. One
+/// without a manifest counts only if it holds a bitgit clone and no `run`
+/// holds the task lock (`run` creates the directory with the manifest).
+pub(super) fn broken_tasks(paths: &Paths, projects: &[PathBuf]) -> Vec<Broken> {
+    let mut out = Vec::new();
+    for root in projects {
+        for e in entries(&root.join(manifest::AGENTS_DIR)) {
+            let Ok(id) = TaskId::parse(&e.name) else {
+                continue;
+            };
+            if !e.is_dir {
+                continue;
+            }
+            let clones: Vec<PathBuf> = entries(&e.path)
+                .into_iter()
+                .filter(|c| c.is_dir && c.path.join(".git").is_dir())
+                .map(|c| c.path)
+                .collect();
+            let problem = match TaskManifest::load(&e.path.join(manifest::FILE_NAME)) {
+                Ok(_) => continue,
+                Err(manifest::ManifestError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    let task = Task::new(paths, root, id);
+                    let idle = matches!(
+                        Lock::try_acquire(task.lock_path(), Mode::Exclusive),
+                        Ok(Some(_))
+                    );
+                    if !idle || !clones.iter().any(|c| is_bitgit_clone(c)) {
+                        continue;
+                    }
+                    "task directory has bitgit clones but no manifest (a done was interrupted, or the manifest was deleted)".to_owned()
+                }
+                Err(err) => format!("task manifest is unreadable: {err}"),
+            };
+            out.push(Broken {
+                dir: e.path,
+                problem,
+                clones,
+            });
+        }
+    }
+    out
+}
+
+/// A clone bitgit made: it points `git fetch` at bitgit's upload-pack.
+fn is_bitgit_clone(dir: &Path) -> bool {
+    Git::new(dir)
+        .args(["config", "--get", "remote.origin.uploadpack"])
+        .read()
+        .is_ok_and(|v| v.contains("upload-pack"))
+}
+
 fn trash_guard(paths: &Paths, trash: &Path) -> Guard {
     taskclone::trash_lock(&paths.locks_dir(), trash).map_or(Guard::None, Guard::Trash)
 }
 
-/// Whether the background deleter of a `.trash-*` is still running. Read
-/// only when the lock file exists: a missing one was never held.
-pub(super) fn trash_in_use(lock: &Path) -> bool {
+/// Whether someone holds `lock` now. Read only when the lock file exists:
+/// a missing one was never held (and is not created here).
+pub(super) fn lock_held(lock: &Path) -> bool {
     lock.exists() && matches!(Lock::try_acquire(lock, Mode::Exclusive), Ok(None))
 }
 
@@ -396,7 +506,7 @@ fn is_temp(name: &str) -> bool {
 }
 
 /// Deletes a leftover if its guard allows; `Ok(Some(reason))` if kept.
-fn clean(r: &Residue) -> Result<Option<String>> {
+fn clean(paths: &Paths, r: &Residue) -> Result<Option<String>> {
     let _held = match &r.guard {
         Guard::None => None,
         Guard::Trash(lock) => match Lock::try_acquire(lock, Mode::Exclusive)? {
@@ -427,6 +537,25 @@ fn clean(r: &Residue) -> Result<Option<String>> {
             None
         }
     };
+    // A task `done` renamed away and was killed before archiving its manifest.
+    // Only "not found" means no manifest: one that cannot be looked at
+    // would be deleted unarchived.
+    let manifest = r.path.join(manifest::FILE_NAME);
+    let has_manifest = if matches!(r.guard, Guard::Trash(_)) {
+        taskclone::present(&manifest)
+    } else {
+        Ok(false)
+    };
+    match has_manifest {
+        Ok(false) => {}
+        Ok(true) => match TaskManifest::load(&manifest) {
+            Ok(m) => {
+                Task::new(paths, m.project, m.task).archive_from(&manifest)?;
+            }
+            Err(e) => return Ok(Some(format!("task manifest not archived: {e}"))),
+        },
+        Err(e) => return Ok(Some(format!("task manifest not archived: {}", e.reason))),
+    }
     match r.path.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // gone meanwhile
         Ok(m) if m.is_dir() => taskclone::remove_tree(&r.path)?,
@@ -486,8 +615,19 @@ fn print_human(r: &Report) {
             );
         }
     }
-    for p in &r.removed {
+    // One line for the lock files of finished tasks: there is one or two
+    // per task ever run, hundreds on the first gc after an upgrade.
+    let locks = |p: &&PathBuf| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("task-"))
+            && p.extension().is_some_and(|x| x == "lock")
+    };
+    for p in r.removed.iter().filter(|p| !locks(p)) {
         println!("removed {}", p.display());
+    }
+    let n = r.removed.iter().filter(locks).count();
+    if n > 0 {
+        println!("removed {n} lock file(s) of finished tasks");
     }
     for s in &r.skipped {
         println!("skipped {}: {}", s.path.display(), s.reason);

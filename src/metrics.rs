@@ -12,6 +12,9 @@
 //! `bitgit upload-pack`). Each event is one `write` of one whole line to a
 //! file opened with `O_APPEND`, so concurrent processes cannot interleave
 //! lines. Events carry no URLs, credentials or file contents.
+//!
+//! Past [`MAX_BYTES`] the log is renamed to `events.jsonl.1` (replacing the
+//! previous one) and a new one starts; readers read both.
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
@@ -27,6 +30,10 @@ use crate::paths::Paths;
 use crate::repoid::RepoId;
 
 pub const FILE_NAME: &str = "events.jsonl";
+
+/// Size past which the log is rotated: it then keeps 10 to 20 MB, months
+/// of events for a busy machine.
+pub const MAX_BYTES: u64 = 10 * 1024 * 1024;
 
 /// One line of the event log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,10 +109,10 @@ pub fn record(paths: &Paths, repo: &RepoId, kind: Kind) {
         repo: repo.clone(),
         kind,
     };
-    let _ = append(&file(paths), &event);
+    let _ = append(&file(paths), &event, MAX_BYTES);
 }
 
-fn append(file: &Path, event: &Event) -> io::Result<()> {
+fn append(file: &Path, event: &Event, max: u64) -> io::Result<()> {
     let mut line = serde_json::to_vec(event)?;
     line.push(b'\n');
     if let Some(dir) = file.parent() {
@@ -115,10 +122,45 @@ fn append(file: &Path, event: &Event) -> io::Result<()> {
     // positions and writes it atomically, so lines of concurrent writers
     // never interleave (lines are a few hundred bytes at most).
     let mut f = OpenOptions::new().create(true).append(true).open(file)?;
-    match f.write(&line)? {
-        n if n == line.len() => Ok(()),
-        _ => Err(io::Error::other("short write")),
+    if f.write(&line)? != line.len() {
+        return Err(io::Error::other("short write"));
     }
+    if f.metadata()?.len() > max {
+        rotate(file, max)?;
+    }
+    Ok(())
+}
+
+/// `events.jsonl.1`
+pub fn rotated(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(".1");
+    PathBuf::from(name)
+}
+
+/// Renames a log past `max` to [`rotated`]. One rotator at a time, and
+/// it checks the size again: a second process that saw the same large
+/// file must not rotate the fresh one over it. Writers that opened the old
+/// file finish their line there; it is read too.
+fn rotate(file: &Path, max: u64) -> io::Result<()> {
+    let lock = rotated(file).with_extension("lock");
+    let Ok(Some(_held)) = crate::lock::Lock::try_acquire(&lock, crate::lock::Mode::Exclusive)
+    else {
+        return Ok(()); // someone else is rotating it
+    };
+    if fs::metadata(file)?.len() > max {
+        fs::rename(file, rotated(file))?;
+    }
+    Ok(())
+}
+
+/// [`read`] of the rotated log, then the current one.
+pub fn read_all(file: &Path) -> io::Result<(Vec<Event>, usize)> {
+    let (mut events, mut skipped) = read(&rotated(file))?;
+    let (newer, more) = read(file)?;
+    events.extend(newer);
+    skipped += more;
+    Ok((events, skipped))
 }
 
 /// Reads the event log. A missing file is empty; unparsable lines (e.g. a
@@ -225,6 +267,43 @@ mod tests {
         let line = fs::read_to_string(file(&paths)).unwrap();
         assert!(line.starts_with("{\"ts\":"), "{line}");
         assert!(line.contains("\"repo\":\"github.com-org-api\",\"event\":\"upload_pack\""));
+    }
+
+    #[test]
+    fn the_log_rotates_past_its_size_and_both_parts_are_read() {
+        let dir = TestDir::new();
+        let log = dir.path().join("logs").join(FILE_NAME);
+        let id = RepoId::parse("github.com-org-api").unwrap();
+        let ev = |ms| Event {
+            ts: Local::now().fixed_offset(),
+            repo: id.clone(),
+            kind: Kind::Run {
+                ms,
+                path: RunPath::Cow,
+            },
+        };
+        let line = serde_json::to_vec(&ev(0)).unwrap().len() as u64 + 1;
+        // Rotates on the write that takes it past three lines.
+        for ms in 0..4 {
+            append(&log, &ev(ms), 3 * line).unwrap();
+        }
+        assert!(!log.exists());
+        assert_eq!(read(&rotated(&log)).unwrap().0.len(), 4);
+        append(&log, &ev(4), 3 * line).unwrap();
+        let (all, skipped) = read_all(&log).unwrap();
+        let ms: Vec<u64> = all
+            .iter()
+            .map(|e| match e.kind {
+                Kind::Run { ms, .. } => ms,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!((ms, skipped), (vec![0, 1, 2, 3, 4], 0));
+        // The next rotation replaces the older part.
+        for ms in 5..8 {
+            append(&log, &ev(ms), 3 * line).unwrap();
+        }
+        assert_eq!(read_all(&log).unwrap().0.len(), 4);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! `bitgit sync`: force-refresh every Store of a project and the templates
-//! that already exist (for cron / launchd warm-up). Stores that
-//! do not exist yet are created; templates are only made by `run`.
+//! that already exist and lag behind their Store (for cron / launchd
+//! warm-up). Stores that do not exist yet are created; templates are only
+//! made by `run`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -63,7 +64,7 @@ pub fn run(args: Args) -> Result<()> {
                 ttl: config.freshness_ttl,
                 force: true,
                 lock_timeout: DEFAULT_LOCK_TIMEOUT,
-                fetch_timeout: config.fetch_timeout,
+                fetch_timeout: config.refresh_timeout,
             })? {
                 Refresh::Joined => "store fetched by another process",
                 _ => "store fetched",
@@ -74,8 +75,9 @@ pub fn run(args: Args) -> Result<()> {
         let tpl_note = if !tpl.exists() {
             "no template"
         } else {
-            match tpl.refresh(&common::clone_config(spec, &upload_pack))? {
+            match tpl.refresh_if_behind(&common::clone_config(spec, &upload_pack))? {
                 Ensured::Fresh => "template refreshed by another process",
+                Ensured::Current => "template up to date",
                 _ => "template refreshed",
             }
         };

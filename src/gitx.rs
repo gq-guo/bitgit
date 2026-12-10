@@ -27,6 +27,10 @@ pub struct Git {
     args: Vec<OsString>,
     /// Kill git if it runs longer (see [`Git::timeout`]).
     timeout: Option<Duration>,
+    /// The `-C` directory, if any.
+    dir: Option<std::path::PathBuf>,
+    /// [`Git::own_ssh`] set `BatchMode=yes`: failures may get a hint.
+    batch_ssh: bool,
 }
 
 /// Failure of a git invocation.
@@ -54,7 +58,10 @@ impl Git {
     pub fn new(dir: impl AsRef<Path>) -> Self {
         let mut cmd = Command::new("git");
         cmd.arg("-C").arg(dir.as_ref());
-        Git::wrap(cmd)
+        Git {
+            dir: Some(dir.as_ref().to_owned()),
+            ..Git::wrap(cmd)
+        }
     }
 
     /// `git ...` in the current directory, for commands that need no
@@ -73,7 +80,19 @@ impl Git {
             cmd,
             args: Vec::new(),
             timeout: None,
+            dir: None,
+            batch_ssh: false,
         }
+    }
+
+    /// For bitgit's own calls to a remote: ssh with `BatchMode=yes` and
+    /// connection reuse, unless the user configured ssh (see [`crate::ssh`]).
+    pub fn own_ssh(mut self) -> Self {
+        if let Some(cmd) = crate::ssh::command(self.dir.as_deref()) {
+            self.cmd.env("GIT_SSH_COMMAND", cmd);
+            self.batch_ssh = true;
+        }
+        self
     }
 
     /// Kills git and every process it started (ssh, a remote helper) with
@@ -109,17 +128,21 @@ impl Git {
 
     /// Runs git and returns its raw output; non-zero exit is an error.
     pub fn run(self) -> Result<Output, GitError> {
+        let batch_ssh = self.batch_ssh;
         let (out, cmd) = self.output()?;
         if out.status.success() {
-            Ok(out)
-        } else {
-            Err(GitError::Failed {
-                cmd,
-                code: out.status.code(),
-                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            })
+            return Ok(out);
         }
+        let mut stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        if let Some(h) = crate::ssh::hint(&stderr).filter(|_| batch_ssh) {
+            stderr = format!("{}\n{h}\n", stderr.trim_end());
+        }
+        Err(GitError::Failed {
+            cmd,
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr,
+        })
     }
 
     /// Runs git and returns stdout (lossy UTF-8) without trailing newlines.

@@ -27,6 +27,11 @@ pub const VERSION: u32 = 2;
 pub const FILE_NAME: &str = "bitgit-task.json";
 /// Directory under the project root that holds task workspaces.
 pub const AGENTS_DIR: &str = ".agents";
+/// Prefix of [`write_atomic`]'s temp file, next to the file it replaces.
+pub const TEMP_PREFIX: &str = ".bitgit-tmp-";
+/// What macOS Finder leaves in a directory it showed: not work, it goes
+/// with the task (and only this name; editors' directories still count).
+pub const FINDER_FILE: &str = ".DS_Store";
 
 /// How long a manifest read-modify-write waits for another writer.
 const UPDATE_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -437,8 +442,13 @@ impl Task {
     /// returns the new path. Never overwrites an earlier archive (the same
     /// task id may be run and finished again later).
     pub fn archive(&self) -> Result<PathBuf, ManifestError> {
+        self.archive_from(&self.manifest_path())
+    }
+
+    /// [`Task::archive`] of the manifest at `src`: the task directory may
+    /// already be renamed to a `.trash-*` (`done`, `gc`).
+    pub fn archive_from(&self, src: &Path) -> Result<PathBuf, ManifestError> {
         let _guard = self.update_lock()?;
-        let src = self.manifest_path();
         let dir = self.paths.archive_dir();
         let io_err = |path: &Path| {
             let path = path.to_owned();
@@ -454,13 +464,13 @@ impl Task {
             };
             let dst = dir.join(name);
             // hard_link fails if dst exists: an atomic "rename without clobber".
-            match fs::hard_link(&src, &dst) {
+            match fs::hard_link(src, &dst) {
                 Ok(()) => {
-                    fs::remove_file(&src).map_err(io_err(&src))?;
+                    fs::remove_file(src).map_err(io_err(src))?;
                     return Ok(dst);
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(io_err(&src)(e)),
+                Err(e) => return Err(io_err(src)(e)),
             }
         }
         unreachable!()
@@ -483,7 +493,7 @@ pub fn write_atomic(
         _ => Path::new("."),
     };
     let tmp = tempfile::Builder::new()
-        .prefix(".bitgit-tmp-")
+        .prefix(TEMP_PREFIX)
         .permissions(fs::Permissions::from_mode(0o666))
         .tempfile_in(dir)?;
     let mut w = BufWriter::new(tmp);

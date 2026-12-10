@@ -301,6 +301,7 @@ fn config_missing_file_gives_defaults() {
     assert_eq!(cfg, Config::default());
     assert_eq!(cfg.freshness_ttl, Duration::from_secs(30));
     assert_eq!(cfg.fetch_timeout, Duration::from_secs(3600));
+    assert_eq!(cfg.refresh_timeout, Duration::from_secs(600));
     assert_eq!(cfg.template_max_age, Duration::from_secs(24 * 3600));
     assert_eq!(Config::parse("").unwrap(), Config::default());
 }
@@ -330,6 +331,8 @@ fetch = ["main", "release/*"]
     let cfg = Config::load(&paths).unwrap();
     assert_eq!(cfg.freshness_ttl, Duration::from_secs(300));
     assert_eq!(cfg.fetch_timeout, Duration::from_secs(7200));
+    // Set before the two were split, it still bounds refreshes too.
+    assert_eq!(cfg.refresh_timeout, Duration::from_secs(7200));
     assert_eq!(cfg.template_max_age, Duration::from_secs(7200));
     let api = RepoId::parse("github.com-org-api").unwrap();
     assert_eq!(
@@ -349,6 +352,17 @@ fetch = ["main", "release/*"]
         old.repo_id(&Config::default()).unwrap().as_str(),
         "github.com-org-oldname"
     );
+}
+
+#[test]
+fn refresh_timeout_is_its_own_or_follows_fetch_timeout() {
+    let both =
+        Config::parse("[freshness]\nfetch_timeout = \"2h\"\nrefresh_timeout = \"3m\"\n").unwrap();
+    assert_eq!(both.fetch_timeout, Duration::from_secs(7200));
+    assert_eq!(both.refresh_timeout, Duration::from_secs(180));
+    let only = Config::parse("[freshness]\nrefresh_timeout = \"3m\"\n").unwrap();
+    assert_eq!(only.fetch_timeout, Duration::from_secs(3600));
+    assert_eq!(only.refresh_timeout, Duration::from_secs(180));
 }
 
 #[test]
@@ -372,6 +386,10 @@ fn config_bad_values() {
         (
             "[freshness]\nfetch_timeout = \"0s\"\n",
             "freshness.fetch_timeout",
+        ),
+        (
+            "[freshness]\nrefresh_timeout = \"0s\"\n",
+            "freshness.refresh_timeout",
         ),
         ("[template]\nmax_age = \"\"\n", "template.max_age"),
         ("[alias]\n\"a/b\" = \"c\"\n", "alias"),
@@ -413,6 +431,20 @@ fn projects_register_list_prune() {
     fs::remove_dir(&b).unwrap();
     assert_eq!(projects::prune(&paths).unwrap(), [b]);
     assert_eq!(projects::list(&paths).unwrap(), [a]);
+}
+
+#[test]
+fn damaged_projects_file_reads_as_empty_and_is_rewritten() {
+    let tmp = TestDir::new();
+    let paths = Paths::new(tmp.path().join("home"));
+    fs::create_dir_all(paths.home()).unwrap();
+    fs::write(paths.projects_file(), "{\"version\": 1, \"proj").unwrap();
+    assert!(projects::list(&paths).unwrap().is_empty());
+    assert!(projects::prune(&paths).unwrap().is_empty());
+    let a = tmp.path().join("a");
+    fs::create_dir_all(&a).unwrap();
+    assert!(projects::register(&paths, &a).unwrap());
+    assert_eq!(projects::list(&paths).unwrap(), [a.canonicalize().unwrap()]);
 }
 
 #[test]

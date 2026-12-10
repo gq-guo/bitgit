@@ -52,6 +52,7 @@ Dependencies are not in the clone (`.venv`, `node_modules`, build output). When 
 
 - Use git as usual: commit, branch, rebase, stash.
 - `git fetch` / `git pull` go through bitgit's local cache and can be up to 30 seconds behind. To get a commit someone just pushed: `bitgit sync`, then `git fetch`.
+- A bitgit warning containing `using existing data` means bitgit did not get the remote's latest state, so the clone may be behind. If the task needs the latest remote state, run `bitgit sync`, then `git fetch` in the clone. If that still fails, tell the user; do not work around it.
 - `git remote get-url origin` is a local path; the GitHub URL is `git remote get-url --push origin`. Do not add `upstream` or `github` remotes: they break `gh pr create --fill` and `bitgit done --pr`.
 
 ## 4. Add commits to an existing PR
@@ -92,6 +93,7 @@ If `done` refuses, nothing was pushed or deleted. Line 1 says why, the `hint:` l
 | `--push will not push main` (default or base branch), hint `git -C ... branch -m main <task>-main` | Run that rename, then `bitgit done <task> --push`. |
 | `origin has commits on it this clone does not have`, hint `pull --rebase` | Run the hinted `git -C <clone> pull --rebase origin <b>`, resolve conflicts, rerun `done`. If the pull brings nothing, run `bitgit sync` and pull again. |
 | hint `git -C ... push origin <b>, then bitgit done <task>` | The branch already exists on origin and was not pushed from this clone. Confirm it is the branch the user means, then run that push. Do not rename it (that opens a second PR). |
+| `files not made by bitgit` (files next to the clones in the task directory) | If you wrote them for the task: move them into a clone and commit, or out of `.agents/`, then rerun `done`. If you did not write them: ask the user. Never `--discard` on your own. |
 | `could not ask <url> whether it has them` | Network or auth problem. Check with `git ls-remote <push url>` and retry. |
 | a PR line says `failed` | Branches are pushed and the task is kept. Fix the `gh` error (for example `gh auth status`), then rerun `bitgit done <task> --pr`. |
 
@@ -107,3 +109,5 @@ If `done` refuses, nothing was pushed or deleted. Line 1 says why, the `hint:` l
 ## 7. When something is wrong
 
 Run `bitgit doctor` first and follow its `FAIL` / `warn` lines (`bitgit doctor --fix` repairs paths after the binary moved). Every bitgit error prints the reason on line 1 and the command to try on the `hint:` line.
+
+If an error says `bitgit runs ssh with BatchMode=yes`, ssh needed a key passphrase or a host key answer that bitgit does not let it ask for. Tell the user: they add the key with `ssh-add` or connect once with `ssh -T git@<host>`, or set `BITGIT_SSH_MUX=0`. Do not set `BITGIT_SSH_MUX=0` yourself to get past it: ssh would then wait for a prompt nobody answers.
