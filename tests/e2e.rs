@@ -2311,14 +2311,17 @@ fn a_failed_background_delete_is_explained_by_doctor() {
     );
     let moved = t.join("api/stuck.txt");
     chflags("nouchg", &moved);
+    // This trash's own lock: gc's template rebuild may still be deleting the
+    // old template in the background, holding a trash lock of its own.
+    let suffix = t.file_name().unwrap().to_string_lossy();
+    let lock = env.home.join("locks").join(format!(
+        "trash-{}.lock",
+        suffix.strip_prefix(".trash-").unwrap()
+    ));
+    assert!(lock.exists(), "{}", lock.display());
     env.ok(&proj, &["gc"]);
     assert!(trash().is_none());
-    assert!(!env.home.join("locks").read_dir().unwrap().any(|e| {
-        e.unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with("trash-")
-    }));
+    assert!(!lock.exists(), "{}", lock.display());
 }
 
 #[test]
