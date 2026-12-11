@@ -15,7 +15,7 @@
 <a class="skip" href="#content">Skip to content</a>
 
 <header class="topbar">
-  <a class="brand" href="index.html"><img src="icon.svg" alt="" width="28" height="28">bitgit <span class="ver">0.0.3</span></a>
+  <a class="brand" href="index.html"><img src="icon.svg" alt="" width="28" height="28">bitgit <span class="ver">0.0.4</span></a>
   <span class="spacer"></span>
   <nav aria-label="Site">
     <a href="zh/index.html" hreflang="zh-CN" lang="zh-CN">简体中文</a>
@@ -137,7 +137,7 @@ cargo install --locked --path .</code></pre></div>
 </ul>
 <p>Run <code>bitgit doctor</code> once after installing; it checks each of these:</p>
 <div class="code"><pre class="console"><code>$ bitgit doctor
-ok    bitgit: bitgit 0.0.3 (abc1234 2026-01-01) [/Users/x/src/bitgit]
+ok    bitgit: bitgit 0.0.4 (abc1234 2026-01-01) [/Users/x/src/bitgit]
 ok    git: git version 2.56.0
 ok    filesystem: copy-on-write supported [/Users/x/.bitgit/templates]
 ok    filesystem: hard links work [/Users/x/.bitgit]
@@ -146,8 +146,8 @@ ok    uploadpack: 5 template(s) and task clone(s) point to an existing bitgit
 ok    template-config: 3 template(s) configured
 ok    residue: no leftovers
 ok    gh: gh found [/usr/local/bin/gh]
-ok    update: 0.0.3 is the latest release (checked less than an hour ago)</code></pre></div>
-<p><code>bitgit --version</code> prints the version and the commit it was built from, such as <code>bitgit 0.0.3 (abc1234 2026-01-01)</code>; <code>-dirty</code> is added when the build had uncommitted changes.</p>
+ok    update: 0.0.4 is the latest release (checked less than an hour ago)</code></pre></div>
+<p><code>bitgit --version</code> prints the version and the commit it was built from, such as <code>bitgit 0.0.4 (abc1234 2026-01-01)</code>; <code>-dirty</code> is added when the build had uncommitted changes.</p>
 
 <h2 id="quick-start">Quick start <a class="anchor" href="#quick-start" aria-label="Link to this section">#</a></h2>
 
@@ -506,14 +506,14 @@ skipped /Users/x/.bitgit/templates/.trash-V3THOLe1q51O: being deleted in the bac
 
 <h3 id="updates">Updates <a class="anchor" href="#updates" aria-label="Link to this section">#</a></h3>
 <p>At most once a day bitgit lists the <code>v*</code> tags of the public repository with <code>git ls-remote --tags</code>, in a background process that does not slow the command down. It sends nothing else, and a failed check waits for the next day. When a newer version exists, <code>run</code> and <code>done</code> add one line on stderr (at most once a day per version; stdout and <code>--json</code> do not change):</p>
-<div class="code"><pre class="text"><code>bitgit: 0.0.4 is available (you have 0.0.3); run: bitgit upgrade</code></pre></div>
+<div class="code"><pre class="text"><code>bitgit: 0.0.5 is available (you have 0.0.4); run: bitgit upgrade</code></pre></div>
 <p>The <code>update</code> line of <code>doctor</code> always shows the current state:</p>
-<div class="code"><pre class="text"><code>warn  update: 0.0.4 is available (you have 0.0.3)
+<div class="code"><pre class="text"><code>warn  update: 0.0.5 is available (you have 0.0.4)
       hint: bitgit upgrade</code></pre></div>
 <p><code>bitgit upgrade --check</code> only reports; <code>bitgit upgrade</code> prints the command and runs it:</p>
 <div class="code"><pre class="console"><code>$ bitgit upgrade --check
-current  0.0.3 (abc1234 2026-01-01)
-latest   0.0.4
+current  0.0.4 (abc1234 2026-01-01)
+latest   0.0.5
 install  source checkout /Users/x/src/bitgit (at abc12346d0a0, built from abc1234)
 upgrade  cargo install --locked --path /Users/x/src/bitgit</code></pre></div>
 <div class="table-wrap"><table>
