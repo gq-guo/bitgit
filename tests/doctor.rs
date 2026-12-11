@@ -265,6 +265,39 @@ fn moved_binary_is_detected_and_fixed() {
 }
 
 #[test]
+fn doctor_fixes_the_clones_of_a_copied_project_not_the_original() {
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let a = project(&remote.root().join("a"), &[("api", &remote.url())], None);
+    let a_clone = env.run(&a, "T-1");
+    let c = remote.root().join("c");
+    let st = std::process::Command::new("cp")
+        .arg("-R")
+        .arg(&a)
+        .arg(&c)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    // Both registered, the copy's clone without its uploadpack.
+    let c_clone = env.run(&c, "T-1");
+    assert_eq!(c_clone, c.join(".agents/T-1/api"));
+    git(&c_clone, &["config", "--unset", "remote.origin.uploadpack"]);
+    let a_up = git(&a_clone, &["config", "remote.origin.uploadpack"]);
+
+    let (_, v, _) = env.json(&c, &["doctor", "--json"]);
+    let warned: Vec<PathBuf> = findings(&v, "uploadpack")
+        .iter()
+        .filter(|f| f["status"] == "warn")
+        .map(|f| at(f))
+        .collect();
+    assert_eq!(warned, std::slice::from_ref(&c_clone), "{v}");
+
+    env.ok(&c, &["doctor", "--fix"]);
+    assert!(!git(&c_clone, &["config", "remote.origin.uploadpack"]).is_empty());
+    assert_eq!(git(&a_clone, &["config", "remote.origin.uploadpack"]), a_up);
+}
+
+#[test]
 fn old_template_config_is_reported_and_fixed() {
     let remote = TestRemote::new();
     let env = Env::new(remote.root());

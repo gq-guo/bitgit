@@ -103,9 +103,18 @@ pub fn run(args: Args) -> Result<()> {
         true => Some(metrics(&paths)?),
         false => None,
     };
+    let mut roots = projects::list(&paths)?;
+    // The project here, also when not registered (moved or copied: `run`
+    // registers it again).
+    let here = std::env::current_dir().ok();
+    if let Some(root) = here.and_then(|d| crate::config::find_project_root(&d).ok().flatten())
+        && !roots.contains(&root)
+    {
+        roots.push(root);
+    }
     let status = Status {
         metrics,
-        projects: projects::list(&paths)?
+        projects: roots
             .into_iter()
             .map(|root| ProjectStatus {
                 tasks: tasks(&root, only),

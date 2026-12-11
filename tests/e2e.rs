@@ -1036,19 +1036,11 @@ fn done_refuses_a_clone_it_cannot_look_at() {
     let proj = project(&remote.root().join("proj"), &[("api", &remote.url(), None)]);
     let clone = repo_path(&env.run(&proj, "T-1"), "api");
     std::fs::write(clone.join("wip.txt"), "work").unwrap();
-    // The manifest names a path the task dir does not hold, so the manifest
-    // stays readable while the clone cannot be looked at.
-    let locked = remote.root().join("locked");
-    std::fs::create_dir(&locked).unwrap();
-    let moved = locked.join("api");
-    std::fs::rename(&clone, &moved).unwrap();
+    // The manifest stays readable while the clone cannot be looked at.
     let file = proj.join(".agents/T-1/bitgit-task.json");
-    let mut m: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    m["repos"][0]["path"] = moved.to_str().unwrap().into();
-    std::fs::write(&file, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
-    let mode = |m| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m)).unwrap();
-    mode(0o600);
-    if moved.symlink_metadata().is_ok() {
+    let mode = |m| std::fs::set_permissions(&clone, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    if std::fs::read_dir(&clone).is_ok() {
         mode(0o755);
         eprintln!("skipping: permissions are not enforced (running as root?)");
         return;
@@ -1062,29 +1054,26 @@ fn done_refuses_a_clone_it_cannot_look_at() {
         "{err}"
     );
     assert!(
-        err.contains(&format!("cannot verify: cannot read {}", moved.display())),
+        err.contains(&format!("{}:\n  cannot verify: ", clone.display()))
+            && err.contains("Permission denied"),
         "{err}"
     );
     assert!(file.exists());
     assert_eq!(env.archived(), 0);
 
     let out = env.out(&proj, &["done", "T-1", "--discard"]);
-    mode(0o755);
-    assert!(out.status.success(), "{}", stderr(&out));
     let stdout = String::from_utf8_lossy(&out.stdout);
+    if clone.exists() {
+        mode(0o755);
+    }
+    assert!(out.status.success(), "{}", stderr(&out));
     assert!(stdout.starts_with("discarding:\n"), "{stdout}");
     assert!(
-        stdout.contains(&format!("cannot read {}", moved.display())),
+        stdout.contains(&format!("{}:\n  cannot verify: ", clone.display())),
         "{stdout}"
     );
     assert!(!proj.join(".agents/T-1").exists());
     assert_eq!(env.archived(), 1);
-    // done deletes the task directory only; a clone the manifest placed
-    // elsewhere is left alone.
-    assert_eq!(
-        std::fs::read_to_string(moved.join("wip.txt")).unwrap(),
-        "work"
-    );
 }
 
 /// What sits where nobody can look is not "nothing": `git status` skips a
@@ -1237,6 +1226,103 @@ fn done_stops_at_files_in_the_task_directory_bitgit_did_not_make() {
     );
     assert!(!dir.exists());
     assert_eq!(env.archived(), 2);
+}
+
+/// `cp -R src dst`, the way a user copies a project.
+fn copy_tree(src: &Path, dst: &Path) {
+    let st = Command::new("cp")
+        .arg("-R")
+        .arg(src)
+        .arg(dst)
+        .status()
+        .unwrap();
+    assert!(st.success());
+}
+
+#[test]
+fn done_in_a_moved_project_checks_the_clones_it_deletes() {
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let proj = project(&remote.root().join("proj"), &[("api", &remote.url(), None)]);
+    let clone = repo_path(&env.run(&proj, "T-1"), "api");
+    commit(&clone, "a.txt", "unpushed work");
+    let out = env.out(&proj, &["done", "--task", "T-1"]);
+    assert_eq!(out.status.code(), Some(1), "in place: blocked");
+
+    let moved = remote.root().join("moved");
+    std::fs::rename(&proj, &moved).unwrap();
+    let clone = moved.join(".agents/T-1/api");
+    let out = env.out(&moved, &["done", "--task", "T-1"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("unpushed commits (1)") && err.contains("unpushed work"),
+        "{err}"
+    );
+    assert!(err.contains(&clone.display().to_string()), "{err}");
+    assert!(clone.join("a.txt").exists());
+    assert_eq!(env.archived(), 0);
+
+    // status there shows it, although only the old place is registered.
+    let st: Value = serde_json::from_str(&env.ok(&moved, &["status", "--json"])).unwrap();
+    let here: Vec<&Value> = st["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["root"] == moved.to_str().unwrap())
+        .collect();
+    assert_eq!(here.len(), 1, "{st}");
+    assert_eq!(
+        here[0]["tasks"][0]["repos"][0]["path"],
+        clone.to_str().unwrap(),
+        "{st}"
+    );
+    assert_eq!(here[0]["tasks"][0]["repos"][0]["exists"], true, "{st}");
+
+    // Continuing it works on the clone that is there.
+    let run = env.run(&moved, "T-1");
+    assert_eq!(repo_path(&run, "api"), clone);
+    let out = env.ok(&moved, &["done", "--task", "T-1", "--discard"]);
+    assert!(out.contains("unpushed work"), "{out}");
+    assert!(!moved.join(".agents/T-1").exists());
+}
+
+#[test]
+fn done_in_a_copied_project_leaves_the_original_alone() {
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let a = project(&remote.root().join("a"), &[("api", &remote.url(), None)]);
+    let a_clone = repo_path(&env.run(&a, "T-2"), "api");
+    let a_sha = commit(&a_clone, "a.txt", "work in a");
+    let a_manifest = std::fs::read(a.join(".agents/T-2/bitgit-task.json")).unwrap();
+
+    let c = remote.root().join("c");
+    copy_tree(&a, &c);
+    let c_clone = c.join(".agents/T-2/api");
+    // Continuing it in the copy hands out the copy's clone.
+    assert_eq!(repo_path(&env.run(&c, "T-2"), "api"), c_clone);
+    let c_sha = commit(&c_clone, "c.txt", "work in c");
+    let out = env.out(&c, &["done", "--task", "T-2"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("work in c") && err.contains(&c_clone.display().to_string()),
+        "{err}"
+    );
+    assert_eq!(head(&c_clone), c_sha);
+
+    let out = env.ok(&c, &["done", "--task", "T-2", "--discard"]);
+    assert!(out.contains("work in c"), "{out}");
+    assert!(!c.join(".agents/T-2").exists());
+    // The original: its task, clone, commit and manifest as they were.
+    assert_eq!(head(&a_clone), a_sha);
+    assert!(a_clone.join("a.txt").exists() && !a_clone.join("c.txt").exists());
+    assert_eq!(
+        std::fs::read(a.join(".agents/T-2/bitgit-task.json")).unwrap(),
+        a_manifest
+    );
+    let out = env.out(&a, &["done", "--task", "T-2"]);
+    assert!(stderr(&out).contains("work in a"), "{}", stderr(&out));
 }
 
 #[test]

@@ -253,6 +253,11 @@ impl Trash {
         if spawn_remover(&self.dir, &self.lock).is_ok() {
             return Ok(()); // dropping `lock` closes only our descriptor
         }
+        self.delete_now()
+    }
+
+    /// Deletes it here and now, for a caller that needs the space back.
+    pub fn delete_now(self) -> Result<()> {
         remove_tree(&self.dir)?;
         let _ = std::fs::remove_file(self.lock.path());
         Ok(())

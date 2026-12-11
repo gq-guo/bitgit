@@ -20,7 +20,10 @@ const BIN: &str = env!("CARGO_BIN_EXE_bitgit");
 /// pull/1, `exists` fails create and lists pull/7, `two` fails create and
 /// lists pull/3 and pull/4, `fail` fails with a token-bearing URL on
 /// stderr, `listfail` fails `pr list` (and `pr create`), `slow` is `ok`
-/// after 2 seconds.
+/// after 2 seconds. `meet` is `ok` once both api's and web's `pr create`
+/// have started (each leaves `$FAKE_GH_LOG.meet.<name>` and waits for the
+/// other, failing after 30 s), so it passes only if they run at once;
+/// `meetlast` sleeps 1 s more after that.
 const FAKE_GH: &str = r#"#!/bin/sh
 # One write per line: PR calls run at once.
 line=$(printf 'gh'; for a in "$@"; do printf '\t%s' "$a"; done)
@@ -31,6 +34,14 @@ for a in "$@"; do [ "$prev" = "--repo" ] && repo="$a"; prev="$a"; done
 mode=ok
 for kv in $FAKE_GH_MODES; do case "$kv" in "$repo="*) mode="${kv#*=}";; esac; done
 case "$1 $2:$mode" in
+  "pr create:meet"|"pr create:meetlast")
+    : > "$FAKE_GH_LOG.meet.${repo#*/}"; i=0
+    while [ ! -e "$FAKE_GH_LOG.meet.api" ] || [ ! -e "$FAKE_GH_LOG.meet.web" ]; do
+      i=$((i+1)); [ "$i" -gt 300 ] && { echo "fake gh: the other pr create never started" >&2; exit 3; }
+      sleep 0.1
+    done
+    [ "$mode" = meetlast ] && sleep 1
+    echo "https://github.com/$repo/pull/2"; exit 0;;
   "pr create:slow") sleep 2; echo "https://github.com/$repo/pull/2"; exit 0;;
   "pr create:ok") echo "Creating pull request"; echo "https://github.com/$repo/pull/1"; exit 0;;
   "pr create:exists") printf 'a pull request for branch "x" into branch "main" already exists:\nhttps://github.com/%s/pull/7\n' "$repo" >&2; exit 1;;
@@ -455,8 +466,9 @@ fn prs_are_opened_at_once_and_listed_in_manifest_order() {
     env.ok(&["run", "--task", "T-10"]);
     env.commit("T-10", "api");
     env.commit("T-10", "web");
-    env.modes = "acme/api=slow acme/web=slow".to_owned();
-    let started_two = std::time::Instant::now();
+    // Each gh waits until the other has started: run one after the other,
+    // the first gives up after 30 s and done fails. api still answers last.
+    env.modes = "acme/api=meetlast acme/web=meet".to_owned();
     let json: Value =
         serde_json::from_str(&env.ok(&["done", "--task", "T-10", "--pr", "--json"])).unwrap();
     let names: Vec<&str> = json["repos"]
@@ -466,12 +478,13 @@ fn prs_are_opened_at_once_and_listed_in_manifest_order() {
         .map(|r| r["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["api", "web"], "{json}");
-    // Two 2-second gh calls one after the other would take 4 s.
-    let took = started_two.elapsed();
-    assert!(took < std::time::Duration::from_millis(3500), "{took:?}");
     assert!(
-        took >= std::time::Duration::from_secs(2),
-        "the slow gh did not run"
+        json["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["pr_url"].as_str().is_some_and(|u| u.ends_with("/pull/2"))),
+        "{json}"
     );
 }
 

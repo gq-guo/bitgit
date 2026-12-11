@@ -272,13 +272,33 @@ impl TaskManifest {
         Ok(m)
     }
 
-    /// Reads a manifest file.
+    /// Reads a manifest file, its paths pointed at where it was read from
+    /// (see [`TaskManifest::relocate`]).
     pub fn load(path: &Path) -> Result<Self, ManifestError> {
         let text = fs::read_to_string(path).map_err(|source| ManifestError::Io {
             path: path.to_owned(),
             source,
         })?;
-        Self::parse(&text, path)
+        let mut m = Self::parse(&text, path)?;
+        m.relocate(path.parent().unwrap_or(Path::new("")));
+        Ok(m)
+    }
+
+    /// Points the repo paths at `<dir>/<repo name>` and the project at the
+    /// directory holding `.agents`, `dir` being the manifest's directory.
+    /// The stored absolute paths still name the old place after a project
+    /// is moved or copied: checked there, done would check one clone and
+    /// delete another, or touch the original project.
+    pub fn relocate(&mut self, dir: &Path) {
+        for r in &mut self.repos {
+            r.path = dir.join(&r.name);
+        }
+        let agents = dir
+            .parent()
+            .filter(|a| a.file_name() == Some(AGENTS_DIR.as_ref()));
+        if let Some(project) = agents.and_then(Path::parent) {
+            self.project = project.to_owned();
+        }
     }
 
     /// Writes the manifest atomically (temp file + rename), pretty-printed.
@@ -448,6 +468,35 @@ impl Task {
     /// [`Task::archive`] of the manifest at `src`: the task directory may
     /// already be renamed to a `.trash-*` (`done`, `gc`).
     pub fn archive_from(&self, src: &Path) -> Result<PathBuf, ManifestError> {
+        // hard_link fails if dst exists: an atomic "rename without clobber".
+        let dst = self.archive_with(src, |dst| fs::hard_link(src, dst))?;
+        fs::remove_file(src).map_err(|source| ManifestError::Io {
+            path: src.to_owned(),
+            source,
+        })?;
+        Ok(dst)
+    }
+
+    /// [`Task::archive`] of a manifest's `bytes`, read before its task
+    /// directory was deleted (`done` on a full disk).
+    pub fn archive_bytes(&self, bytes: &[u8]) -> Result<PathBuf, ManifestError> {
+        self.archive_with(Path::new("(manifest in memory)"), |dst| {
+            let mut f = fs::File::options().write(true).create_new(true).open(dst)?;
+            f.write_all(bytes)
+                .and_then(|()| f.sync_all())
+                .inspect_err(|_| {
+                    let _ = fs::remove_file(dst);
+                })
+        })
+    }
+
+    /// Puts the archive at the first free `archive/<key>-<time>[-N].json`
+    /// with `put`, which fails with AlreadyExists when the name is taken.
+    fn archive_with(
+        &self,
+        src: &Path,
+        put: impl Fn(&Path) -> io::Result<()>,
+    ) -> Result<PathBuf, ManifestError> {
         let _guard = self.update_lock()?;
         let dir = self.paths.archive_dir();
         let io_err = |path: &Path| {
@@ -463,12 +512,8 @@ impl Task {
                 format!("{stem}-{n}.json")
             };
             let dst = dir.join(name);
-            // hard_link fails if dst exists: an atomic "rename without clobber".
-            match fs::hard_link(src, &dst) {
-                Ok(()) => {
-                    fs::remove_file(src).map_err(io_err(src))?;
-                    return Ok(dst);
-                }
+            match put(&dst) {
+                Ok(()) => return Ok(dst),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(io_err(src)(e)),
             }

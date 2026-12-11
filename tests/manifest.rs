@@ -11,8 +11,8 @@ use bitgit::gitx::testutil::TestDir;
 use bitgit::lock::Lock;
 use bitgit::lock::Mode;
 use bitgit::manifest::{
-    CloneMode, ManifestError, RepoEntry, RepoState, Task, TaskId, TaskManifest, TaskState,
-    write_atomic,
+    CloneMode, FILE_NAME, ManifestError, RepoEntry, RepoState, Task, TaskId, TaskManifest,
+    TaskState, write_atomic,
 };
 use bitgit::paths::Paths;
 use bitgit::repoid::RepoId;
@@ -210,6 +210,26 @@ fn save_load_update() {
 }
 
 #[test]
+fn a_moved_manifest_reads_as_where_it_is() {
+    let (tmp, task) = setup(&["api", "web"]);
+    let moved = tmp.path().join("moved");
+    fs::rename(task.project(), &moved).unwrap();
+    let dir = moved.join(".agents/PROJ-123");
+    let m = TaskManifest::load(&dir.join(FILE_NAME)).unwrap();
+    assert_eq!(m.project, moved);
+    let paths: Vec<PathBuf> = m.repos.iter().map(|r| r.path.clone()).collect();
+    assert_eq!(paths, [dir.join("api"), dir.join("web")]);
+
+    // Not in `.agents` (a manifest in the archive): the project stays.
+    let other = tmp.path().join("other");
+    fs::create_dir_all(&other).unwrap();
+    fs::copy(dir.join(FILE_NAME), other.join(FILE_NAME)).unwrap();
+    let m = TaskManifest::load(&other.join(FILE_NAME)).unwrap();
+    assert_eq!(m.project, task.project());
+    assert_eq!(m.repos[0].path, other.join("api"));
+}
+
+#[test]
 fn load_missing_is_none() {
     let tmp = TestDir::new();
     let task = Task::new(
@@ -317,6 +337,20 @@ fn archive_moves_manifest_without_clobbering() {
     let third = other.archive().unwrap();
     assert_ne!(third, first);
     assert_ne!(third, second);
+}
+
+#[test]
+fn archive_bytes_writes_a_manifest_read_before_the_task_was_deleted() {
+    let (_tmp, task) = setup(&["api"]);
+    let bytes = fs::read(task.manifest_path()).unwrap();
+    fs::remove_file(task.manifest_path()).unwrap();
+    let a = task.archive_bytes(&bytes).unwrap();
+    let b = task.archive_bytes(&bytes).unwrap();
+    assert_ne!(a, b, "never overwrites an earlier archive");
+    for p in [&a, &b] {
+        assert_eq!(fs::read(p).unwrap(), bytes);
+        assert_eq!(TaskManifest::load(p).unwrap().task.as_str(), "PROJ-123");
+    }
 }
 
 #[test]

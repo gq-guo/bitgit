@@ -110,8 +110,21 @@ pub fn run(args: Args) -> Result<()> {
 }
 
 fn collect(paths: &Paths, config: &Config, report: &mut Report) -> Result<()> {
-    report.pruned_projects = projects::prune(paths)?;
-    let projects = projects::list(paths)?;
+    let pruned = projects::prune(paths)?;
+    report.pruned_projects = pruned.gone;
+    // Kept registered but out of reach: nothing of theirs to look at now,
+    // and their tasks' lock files stay.
+    let unreachable: Vec<PathBuf> = pruned.unreachable.iter().map(|(p, _)| p.clone()).collect();
+    let projects: Vec<PathBuf> = projects::list(paths)?
+        .into_iter()
+        .filter(|p| !unreachable.contains(p))
+        .collect();
+    for (path, why) in pruned.unreachable {
+        report.skipped.push(Skip {
+            path,
+            reason: format!("project kept registered: {why}"),
+        });
+    }
     let specs = specs(&projects, config, &mut report.skipped);
     let upload_pack = common::upload_pack_command()?;
 
@@ -156,7 +169,9 @@ fn collect(paths: &Paths, config: &Config, report: &mut Report) -> Result<()> {
                 .push(format!("{}: {}", res.path.display(), e.reason)),
         }
     }
-    report.removed.extend(task_locks(paths, &projects));
+    report
+        .removed
+        .extend(task_locks(paths, &projects, &unreachable));
     for b in broken_tasks(paths, &projects) {
         report.skipped.push(Skip {
             path: b.dir,
@@ -378,7 +393,7 @@ pub(super) fn residue(paths: &Paths, projects: &[PathBuf]) -> Vec<Residue> {
 /// of tasks no registered project has a directory for, each while holding
 /// it: [`Lock`] re-opens a lock whose file was deleted, so a waiter never
 /// ends up holding the deleted file. A held one is left alone.
-fn task_locks(paths: &Paths, projects: &[PathBuf]) -> Vec<PathBuf> {
+fn task_locks(paths: &Paths, projects: &[PathBuf], unreachable: &[PathBuf]) -> Vec<PathBuf> {
     let live: std::collections::BTreeSet<String> = projects
         .iter()
         .flat_map(|root| {
@@ -389,6 +404,15 @@ fn task_locks(paths: &Paths, projects: &[PathBuf]) -> Vec<PathBuf> {
                 .map(move |id| Task::new(paths, root, id).key())
         })
         .collect();
+    // `<base>-<hash>-` of each project out of reach: any of its tasks may live.
+    let spared: Vec<String> = unreachable
+        .iter()
+        .filter_map(|root| {
+            let id = TaskId::parse("x").ok()?;
+            let key = Task::new(paths, root, id).key();
+            Some(key.strip_suffix('x')?.to_owned())
+        })
+        .collect();
     let mut out = Vec::new();
     for e in entries(&paths.locks_dir()) {
         let Some(key) = e.name.strip_prefix("task-").and_then(|n| {
@@ -397,7 +421,7 @@ fn task_locks(paths: &Paths, projects: &[PathBuf]) -> Vec<PathBuf> {
         }) else {
             continue;
         };
-        if e.is_dir || live.contains(key) {
+        if e.is_dir || live.contains(key) || spared.iter().any(|p| key.starts_with(p.as_str())) {
             continue;
         }
         // `_held` lives through the whole chain: deleted while held.

@@ -10,6 +10,24 @@ use crate::diag::redact;
 /// Hint used when an error has no more specific suggestion.
 pub const DEFAULT_HINT: &str = "bitgit doctor";
 
+/// Hint for any failure caused by a full disk.
+pub const DISK_FULL_HINT: &str = "free some disk space, then retry";
+
+/// Whether a full disk (ENOSPC) is anywhere in `err`'s source chain.
+pub fn is_disk_full(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut next = Some(err);
+    while let Some(e) = next {
+        // By kind: a wrapped error (tempfile's, with the path) has no OS code.
+        if e.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::StorageFull)
+        {
+            return true;
+        }
+        next = e.source();
+    }
+    false
+}
+
 /// Result alias for command entry points.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -23,6 +41,9 @@ pub struct Error {
     pub hint: String,
     pub detail: Option<String>,
     pub code: i32,
+    /// A full disk caused it: set by the conversion from the source error,
+    /// and kept when a caller changes the hint.
+    pub disk_full: bool,
 }
 
 impl Error {
@@ -33,6 +54,7 @@ impl Error {
             hint: hint.into(),
             detail: None,
             code: 1,
+            disk_full: false,
         }
     }
 
@@ -71,11 +93,21 @@ impl fmt::Display for Error {
     }
 }
 
-/// Any `std::error::Error` or `anyhow::Error` converts with the default hint.
+/// Any `std::error::Error` or `anyhow::Error` converts with the default
+/// hint, or [`DISK_FULL_HINT`] when a full disk caused it.
 impl<E: Into<anyhow::Error>> From<E> for Error {
     fn from(err: E) -> Self {
+        let err = err.into();
+        let disk_full = err.chain().any(is_disk_full);
+        let hint = match disk_full {
+            true => DISK_FULL_HINT,
+            false => DEFAULT_HINT,
+        };
         // `{:#}` joins the context chain as "outer: inner: root".
-        Error::new(format!("{:#}", err.into()), DEFAULT_HINT)
+        Error {
+            disk_full,
+            ..Error::new(format!("{err:#}"), hint)
+        }
     }
 }
 
@@ -149,5 +181,33 @@ mod tests {
         let e = r.hint("bitgit gc").unwrap_err();
         assert_eq!(e.reason, "outer: root");
         assert_eq!(e.hint, "bitgit gc");
+    }
+
+    #[test]
+    fn a_full_disk_says_so_in_the_hint() {
+        let full = || std::io::Error::from_raw_os_error(libc::ENOSPC);
+        let e: Error = full().into();
+        assert_eq!(e.hint, DISK_FULL_HINT);
+        assert!(e.disk_full);
+        assert!(e.with_hint("x").disk_full, "a new hint keeps the mark");
+        assert!(!Error::from(std::io::Error::other("x")).disk_full);
+        let e: Error = anyhow::Error::new(full()).context("writing x").into();
+        assert_eq!(e.hint, DISK_FULL_HINT);
+        let e: Error = crate::manifest::ManifestError::Io {
+            path: "m".into(),
+            source: full(),
+        }
+        .into();
+        assert_eq!(e.hint, DISK_FULL_HINT);
+        // tempfile's error: the kind is kept, the OS code is not.
+        let wrapped = std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            format!("{} at path \"x\"", full()),
+        );
+        let e: Error = wrapped.into();
+        assert_eq!(e.hint, DISK_FULL_HINT);
+        // An explicit hint still wins.
+        let r: std::result::Result<(), std::io::Error> = Err(full());
+        assert_eq!(r.hint("bitgit gc").unwrap_err().hint, "bitgit gc");
     }
 }

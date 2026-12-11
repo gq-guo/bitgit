@@ -429,7 +429,7 @@ fn projects_register_list_prune() {
     assert_eq!(projects::list(&paths).unwrap(), [a.clone(), b.clone()]);
 
     fs::remove_dir(&b).unwrap();
-    assert_eq!(projects::prune(&paths).unwrap(), [b]);
+    assert_eq!(projects::prune(&paths).unwrap().gone, [b]);
     assert_eq!(projects::list(&paths).unwrap(), [a]);
 }
 
@@ -440,7 +440,10 @@ fn damaged_projects_file_reads_as_empty_and_is_rewritten() {
     fs::create_dir_all(paths.home()).unwrap();
     fs::write(paths.projects_file(), "{\"version\": 1, \"proj").unwrap();
     assert!(projects::list(&paths).unwrap().is_empty());
-    assert!(projects::prune(&paths).unwrap().is_empty());
+    assert_eq!(
+        projects::prune(&paths).unwrap(),
+        projects::Pruned::default()
+    );
     let a = tmp.path().join("a");
     fs::create_dir_all(&a).unwrap();
     assert!(projects::register(&paths, &a).unwrap());

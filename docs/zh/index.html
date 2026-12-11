@@ -270,6 +270,7 @@ discarding:
     ?? notes.txt
 deleted /Users/x/work/shop/.agents/PROJ-77
 manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-77-20260101T102241.json</code></pre></div>
+<p>磁盘满了 <code>--discard</code> 照样能跑：连把任务挪开的空间都没有时，它先删掉任务目录里的各个 clone 腾出空间，再删其余的。检查已经通过的普通 <code>done</code> 也一样。任务删掉之后仍然没有空间写归档时，任务照样删除，最后一行是 <code>manifest not archived: …</code>。其他命令因为没有空间失败时，提示是 <code>hint: free some disk space, then retry</code>。</p>
 
 <h3 id="parallel">多个任务并行 <a class="anchor" href="#parallel" aria-label="本节链接">#</a></h3>
 <p>任务之间是互相独立的 clone，可以同时开任意多个：每个任务目录配一个终端、一个编辑器窗口或一个 agent。<code>status</code> 列出它们，以及共用的 Store 和模板：</p>
@@ -491,6 +492,8 @@ github.com-acme-web: packs 0 -&gt; 1 (0 -&gt; 896 bytes), 1 template(s) rebuilt
 skipped /Users/x/.bitgit/templates/github.com-acme-api: template not rebuilt: no registered project uses it
 skipped /Users/x/.bitgit/templates/.trash-V3THOLe1q51O: being deleted in the background</code></pre></div>
 <p><code>skipped</code> 行只是说明。这里一个模板是 <code>api</code> 加上 <code>sparse</code> 之前建的，已经没有项目在用；另一个目录还在被之前的命令在后台删除。</p>
+<p><code>gc</code> 只在确定项目目录已经没了时才注销它。暂时访问不到的项目（卷没挂载，或某一级目录没有读权限）保留登记，输出一行说明，例如 <code>skipped /Volumes/ext/shop: project kept registered: its volume under /Volumes is not mounted …</code>。卷挂回来、目录确实没了之后，下一次 <code>gc</code> 再注销。<code>/mnt</code> 或 <code>/media</code> 下有其他内容的普通目录里，项目删掉了就算没了。确定已经不要、<code>gc</code> 却一直保留的项目（例如 <code>/mnt</code> 本身是挂载点、项目在 <code>/mnt/proj</code>）：从 <code>~/.bitgit/projects.json</code> 的 <code>"projects"</code> 列表里删掉它，<code>bitgit doctor</code> 会给出文件路径。</p>
+<p>项目可以连同任务一起移动或复制（<code>mv</code>、<code>cp -R</code>）。bitgit 总是在任务目录里找这个任务的 clone，不管项目现在在哪：<code>done</code> 检查的和删除的是同一批 clone，复制出来的项目里的任务和原项目的互不相干。在移动后的项目里运行 <code>status</code> 能看到它的任务；在那里下一次 <code>run</code> 会登记新位置，旧位置不存在后由 <code>gc</code> 注销。</p>
 <p><code>sync</code> 可以接项目目录作参数，所以能放进 cron 或 launchd 给 Store 预热，比如每 15 分钟一次：</p>
 <div class="code"><pre class="text"><code>*/15 * * * * /opt/homebrew/bin/bitgit sync /Users/x/work/shop</code></pre></div>
 <p><code>status --metrics</code> 里一个 repo 的部分：</p>

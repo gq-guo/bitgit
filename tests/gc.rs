@@ -199,6 +199,68 @@ fn leftovers_are_removed_and_missing_projects_unregistered() {
     fsck(&clone);
 }
 
+#[test]
+fn a_project_that_cannot_be_checked_stays_registered() {
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let locked = remote.root().join("locked");
+    let proj = project(&locked.join("proj"), &[("api", &remote.url())], None);
+    env.run(&proj, "T-1");
+    let paths = env.paths();
+    let locks = || {
+        let mut v: Vec<String> = std::fs::read_dir(paths.locks_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("task-"))
+            .collect();
+        v.sort();
+        v
+    };
+    let before = locks();
+    assert!(!before.is_empty());
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let enforced = std::fs::read_dir(&locked).is_err();
+    let json = env.json(remote.root(), &["gc", "--json"]);
+    let text = env.out(remote.root(), &["gc"]);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !enforced {
+        eprintln!("skipping: permissions are not enforced (running as root?)");
+        return;
+    }
+
+    let (code, v, err) = json;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        paths_in(&v["pruned_projects"]),
+        Vec::<PathBuf>::new(),
+        "{v}"
+    );
+    assert!(
+        v["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["path"] == proj.to_str().unwrap()
+                && s["reason"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("project kept registered: cannot check it: ")),
+        "{v}"
+    );
+    assert_eq!(text.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "skipped {}: project kept registered: ",
+            proj.display()
+        )),
+        "{stdout}"
+    );
+    assert_eq!(projects::list(&paths).unwrap(), std::slice::from_ref(&proj));
+    assert_eq!(locks(), before, "lock files of its tasks were removed");
+}
+
 /// `run` holds the task lock for its whole duration, so a held task lock is
 /// exactly what gc sees while a run builds `<repo>.tmp`.
 #[test]

@@ -270,6 +270,7 @@ discarding:
     ?? notes.txt
 deleted /Users/x/work/shop/.agents/PROJ-77
 manifest archived to /Users/x/.bitgit/archive/shop-c54024b3-PROJ-77-20260101T102241.json</code></pre></div>
+<p>On a full disk <code>--discard</code> still runs: if there is no room even to move the task aside, it first deletes the clones inside the task directory to make some, then the rest. So does a plain <code>done</code> whose checks passed. Should there still be no room for the archive once the task is gone, the task stays deleted and the last line reads <code>manifest not archived: …</code>. Other commands that fail for lack of space end with <code>hint: free some disk space, then retry</code>.</p>
 
 <h3 id="parallel">Several tasks at once <a class="anchor" href="#parallel" aria-label="Link to this section">#</a></h3>
 <p>Tasks are independent clones, so any number can run side by side: one terminal, editor window or agent per task directory. <code>status</code> lists them with the shared stores and templates:</p>
@@ -491,6 +492,8 @@ github.com-acme-web: packs 0 -&gt; 1 (0 -&gt; 896 bytes), 1 template(s) rebuilt
 skipped /Users/x/.bitgit/templates/github.com-acme-api: template not rebuilt: no registered project uses it
 skipped /Users/x/.bitgit/templates/.trash-V3THOLe1q51O: being deleted in the background</code></pre></div>
 <p><code>skipped</code> lines are informational. Here one template was made before <code>sparse</code> was added to <code>api</code> and no project uses it any more, and another directory is still being deleted in the background by an earlier command.</p>
+<p><code>gc</code> unregisters a project only when its directory is surely gone. A project it cannot reach now, on a volume that is not mounted or behind a directory it may not read, stays registered and gets a line such as <code>skipped /Volumes/ext/shop: project kept registered: its volume under /Volumes is not mounted …</code>. Once the volume is back and the directory is really gone, the next <code>gc</code> unregisters it. A project deleted from an ordinary directory with other content under <code>/mnt</code> or <code>/media</code> counts as gone. One that <code>gc</code> keeps although you know it is gone for good (for example <code>/mnt/proj</code> when <code>/mnt</code> itself is a mount): remove it from the <code>"projects"</code> list in <code>~/.bitgit/projects.json</code>; <code>bitgit doctor</code> names the file.</p>
+<p>A project can be moved or copied with its tasks (<code>mv</code>, <code>cp -R</code>). bitgit finds each task's clones inside its task directory, wherever the project now is: <code>done</code> checks and deletes the same clones, and the tasks of a copy are separate from the original's. <code>status</code> run inside a moved project shows its tasks; the next <code>run</code> there registers the new place, and <code>gc</code> unregisters the old one once it is gone.</p>
 <p><code>sync</code> takes the project directory as an argument, so it can keep stores warm from cron or launchd, for example every 15 minutes:</p>
 <div class="code"><pre class="text"><code>*/15 * * * * /opt/homebrew/bin/bitgit sync /Users/x/work/shop</code></pre></div>
 <p>An excerpt of <code>status --metrics</code> for one repo:</p>

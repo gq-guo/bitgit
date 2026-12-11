@@ -106,6 +106,9 @@ struct Output {
     task: String,
     deleted: bool,
     archived: Option<PathBuf>,
+    /// Why the manifest was not archived although the task was deleted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_error: Option<String>,
     repos: Vec<PrOutput>,
 }
 
@@ -252,23 +255,119 @@ pub fn run(args: Args) -> Result<()> {
         .with_detail(detail));
     }
 
-    task.update(|m| {
+    // A full disk must not stop the delete that frees it. The state only
+    // shows in a manifest that a killed done leaves behind, and gc archives
+    // a trash's manifest whatever its state.
+    if let Err(e) = task.update(|m| {
         m.state = TaskState::Done;
         Ok(())
-    })?;
+    }) && !crate::error::is_disk_full(&e)
+    {
+        return Err(e.into());
+    }
+    // For the archive, should there be no room for it until the task is gone.
+    let saved = std::fs::read(task.manifest_path());
+    let dir = task.dir();
     // Rename first: killed after this, gc finds the manifest in the trash
     // and archives it; killed before, the task is still whole.
-    let trash = taskclone::to_trash(&task.dir(), &paths.locks_dir())?
-        .ok_or_else(|| Error::new(format!("{} is gone", task.dir().display()), "bitgit status"))?;
+    let trash = match taskclone::to_trash(&dir, &paths.locks_dir()) {
+        // A full APFS refuses even the rename and the trash's lock file;
+        // deleting still works. Free space with the clones, the manifest
+        // kept (killed now, rerunning done finishes the job), then retry.
+        Err(e) if e.disk_full => {
+            let repos = m.repos.iter().map(|r| (r.name.as_str(), r.path.as_path()));
+            for clone in own_clones(&dir, repos) {
+                taskclone::remove_tree(&clone)?;
+            }
+            match taskclone::to_trash(&dir, &paths.locks_dir()) {
+                // Still no room: the rest goes here and now, the manifest last.
+                Err(e) if e.disk_full => {
+                    delete_in_place(&dir)?;
+                    let archived = archive_saved(&task, saved);
+                    return print_result(&args, task.id(), &prs, Some((&dir, archived)));
+                }
+                r => r,
+            }
+        }
+        r => r,
+    }?
+    .ok_or_else(|| Error::new(format!("{} is gone", dir.display()), "bitgit status"))?;
     let archived = match task.archive_from(&trash.dir.join(manifest::FILE_NAME)) {
-        Ok(a) => a,
+        Ok(a) => {
+            trash.delete()?;
+            Ok(a)
+        }
+        Err(e) if crate::error::is_disk_full(&e) => {
+            trash.delete_now()?;
+            archive_saved(&task, saved)
+        }
         Err(e) => {
-            trash.restore(&task.dir());
+            trash.restore(&dir);
             return Err(e.into());
         }
     };
-    trash.delete()?;
-    print_result(&args, task.id(), &prs, Some((&task.dir(), &archived)))
+    print_result(&args, task.id(), &prs, Some((&dir, archived)))
+}
+
+/// The task's clones as directories of the task directory `dir`, by the
+/// names [`foreign_entries`] counts as bitgit's own: a repo's name or the
+/// last part of its manifest path. Never outside `dir`, even when the
+/// manifest's paths point elsewhere (a project moved or copied).
+fn own_clones<'a>(
+    dir: &Path,
+    repos: impl IntoIterator<Item = (&'a str, &'a Path)>,
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for (name, path) in repos {
+        for n in [Some(std::ffi::OsStr::new(name)), path.file_name()]
+            .into_iter()
+            .flatten()
+        {
+            let one_part = matches!(
+                Path::new(n).components().collect::<Vec<_>>()[..],
+                [std::path::Component::Normal(_)]
+            );
+            let p = dir.join(n);
+            if one_part && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Deletes the task directory where it is, its manifest last: killed
+/// before that, the task is still there for done to finish.
+fn delete_in_place(dir: &Path) -> Result<()> {
+    use anyhow::Context;
+    let manifest = dir.join(manifest::FILE_NAME);
+    let cannot = |p: &Path| format!("cannot delete {}", p.display());
+    let entries =
+        std::fs::read_dir(dir).with_context(|| format!("cannot read {}", dir.display()))?;
+    for e in entries {
+        let p = e
+            .with_context(|| format!("cannot read {}", dir.display()))?
+            .path();
+        if p == manifest {
+            continue;
+        }
+        match p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            true => taskclone::remove_tree(&p)?,
+            false => std::fs::remove_file(&p).with_context(|| cannot(&p))?,
+        }
+    }
+    std::fs::remove_file(&manifest).with_context(|| cannot(&manifest))?;
+    std::fs::remove_dir(dir).with_context(|| cannot(dir))?;
+    Ok(())
+}
+
+/// Archives the manifest read before the task directory was deleted, or
+/// says why it could not.
+fn archive_saved(task: &Task, saved: io::Result<Vec<u8>>) -> std::result::Result<PathBuf, String> {
+    saved
+        .map_err(anyhow::Error::from)
+        .and_then(|b| Ok(task.archive_bytes(&b)?))
+        .map_err(|e| format!("{e:#}"))
 }
 
 /// How `done` names the task directory's own content in its refusal.
@@ -315,13 +414,14 @@ fn print_result(
     args: &Args,
     task: &TaskId,
     prs: &[PrOutput],
-    deleted: Option<(&Path, &Path)>,
+    deleted: Option<(&Path, std::result::Result<PathBuf, String>)>,
 ) -> Result<()> {
     if args.json {
         let out = Output {
             task: task.to_string(),
             deleted: deleted.is_some(),
-            archived: deleted.map(|(_, a)| a.to_owned()),
+            archived: deleted.as_ref().and_then(|(_, a)| a.clone().ok()),
+            archive_error: deleted.as_ref().and_then(|(_, a)| a.clone().err()),
             repos: prs
                 .iter()
                 .map(|p| PrOutput {
@@ -357,7 +457,10 @@ fn print_result(
     }
     if let Some((dir, archived)) = deleted {
         println!("deleted {}", dir.display());
-        println!("manifest archived to {}", archived.display());
+        match archived {
+            Ok(a) => println!("manifest archived to {}", a.display()),
+            Err(e) => println!("manifest not archived: {e}"),
+        }
     }
     Ok(())
 }
@@ -827,6 +930,22 @@ fn sync_store(e: &RepoEntry, paths: &Paths, pushed: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clones_deleted_in_place_stay_in_the_task_directory() {
+        let dir = Path::new("/p/C/.agents/T");
+        // Paths of a project that was copied from A, and odd names.
+        let repos = [
+            ("app", Path::new("/p/A/.agents/T/app")),
+            ("api", Path::new("/p/A/.agents/T/api-renamed")),
+            ("..", Path::new("/p/A/.agents/T/..")),
+            ("a/b", Path::new("/")),
+        ];
+        assert_eq!(
+            own_clones(dir, repos),
+            [dir.join("app"), dir.join("api"), dir.join("api-renamed")]
+        );
+    }
 
     #[test]
     fn github_repo_accepts_github_urls_only() {

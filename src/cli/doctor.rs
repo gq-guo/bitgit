@@ -250,6 +250,21 @@ fn check_volumes(paths: &Paths, projects: &[PathBuf], out: &mut Vec<Finding>) {
     let mut same = 0;
     for root in projects {
         if !root.is_dir() {
+            if let Some(why) = projects::unreachable(root) {
+                out.push(
+                    finding(
+                        "volume",
+                        Status::Warn,
+                        format!("registered project cannot be reached: {why}"),
+                    )
+                    .at(root)
+                    .hint(format!(
+                        "mount its volume or fix the permissions; if it is gone for good, remove it from the \"projects\" list in {} (keep it valid JSON)",
+                        paths.projects_file().display()
+                    )),
+                );
+                continue;
+            }
             out.push(
                 finding(
                     "volume",
