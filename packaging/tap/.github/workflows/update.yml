@@ -60,9 +60,11 @@ jobs:
             [[ $line =~ ^[[:space:]]*url[[:space:]]+\"([^\"]*)\"[[:space:]]*$ ]] && [[ ${BASH_REMATCH[1]} == "$prefix"* ]] \
               || fail "url outside $prefix: $line"
           done < <(grep -E '^[[:space:]]*url[[:space:]]' "$NEW")
-          # Any other address in the file may only be the project homepage.
+          # Any other address in the file may only be the project homepage or
+          # its GitHub Pages docs site (the caveats link there).
+          site="https://${SOURCE%%/*}.github.io/${SOURCE#*/}/"
           while IFS= read -r u; do
-            [[ $u == "$prefix"* || $u == "https://github.com/$SOURCE" ]] || fail "unexpected URL: $u"
+            [[ $u == "$prefix"* || $u == "https://github.com/$SOURCE" || $u == "$site"* ]] || fail "unexpected URL: $u"
           done < <(grep -oE '[a-zA-Z][a-zA-Z0-9+.-]*://[^"'"'"'[:space:]]*' "$NEW" || true)
 
           versions=$(grep -cE '^[[:space:]]*version[[:space:]]' "$NEW" || true)
