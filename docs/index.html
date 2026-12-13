@@ -428,7 +428,7 @@ title_prefix = { testing = "[WIP] " }</code></pre></div>
 <p>The body still comes from <code>--fill</code>, and titles of existing pull requests are not changed.</p>
 
 <h3 id="setup"><code>setup</code> and <code>sparse</code> <a class="anchor" href="#setup" aria-label="Link to this section">#</a></h3>
-<p><code>setup</code> runs inside the repo's template, once, and again whenever the template is rebuilt. Every task clone is a copy of the template, so it starts with the installed dependencies at no cost. Two rules:</p>
+<p><code>setup</code> runs inside the repo's template when it is made, and again whenever the template is refreshed (by <code>run</code> once it is older than <code>[template] max_age</code>, by <code>sync</code> when it is behind) or rebuilt by <code>gc</code>. Every task clone is a copy of the template, so it starts with the installed dependencies at no cost. Two rules:</p>
 <ul>
   <li>Only output that does not depend on its path belongs in <code>setup</code>, such as <code>node_modules</code>. Directories that record absolute paths, like a Python <code>.venv</code>, break when copied; install those inside the task clone.</li>
   <li>The output must be ignored by the repo's <code>.gitignore</code>. Otherwise <code>done</code> sees it as uncommitted files and refuses.</li>
@@ -477,7 +477,7 @@ check = true       # daily check for a new release</code></pre></div>
     <tr><td><code>bitgit status [&lt;task&gt;]</code></td><td>Lists tasks, stores and templates.</td></tr>
     <tr><td><code>bitgit status --metrics</code></td><td>Adds disk use, task start times, fetch counts and how often <code>done</code> was blocked.</td></tr>
     <tr><td><code>bitgit sync [&lt;project&gt;]</code></td><td>Refreshes every store and template of the project now.</td></tr>
-    <tr><td><code>bitgit gc</code></td><td>Incremental repacks, template rebuilds, cleanup of directories left behind by interrupted commands.</td></tr>
+    <tr><td><code>bitgit gc</code></td><td>Incremental repacks, rebuilds of templates that need one, cleanup of directories left behind by interrupted commands.</td></tr>
     <tr><td><code>bitgit doctor [--fix]</code></td><td>Checks the environment. <code>--fix</code> repairs paths and template settings that broke when the bitgit binary moved.</td></tr>
     <tr><td><code>bitgit upgrade [--check]</code></td><td>Looks up the latest release and upgrades the way bitgit was installed.</td></tr>
   </tbody>
@@ -492,6 +492,7 @@ github.com-acme-web: packs 0 -&gt; 1 (0 -&gt; 896 bytes), 1 template(s) rebuilt
 skipped /Users/x/.bitgit/templates/github.com-acme-api: template not rebuilt: no registered project uses it
 skipped /Users/x/.bitgit/templates/.trash-V3THOLe1q51O: being deleted in the background</code></pre></div>
 <p><code>skipped</code> lines are informational. Here one template was made before <code>sparse</code> was added to <code>api</code> and no project uses it any more, and another directory is still being deleted in the background by an earlier command.</p>
+<p><code>gc</code> rebuilds a template only when that would change something on disk: it is behind its store, a tracked file in it was changed or deleted, or one of its object files is not the store's own file (a refresh copied objects in, or the store's packs were rewritten). Otherwise the line ends with <code>1 up to date</code>, and <code>--json</code> lists it under <code>templates_up_to_date</code>. To rebuild one anyway, for example to run <code>setup</code> in a clean template, delete its directory under <code>~/.bitgit/templates/</code> while no <code>run</code> is in progress; the next <code>run</code> makes it again.</p>
 <p><code>gc</code> unregisters a project only when its directory is surely gone. A project it cannot reach now, on a volume that is not mounted or behind a directory it may not read, stays registered and gets a line such as <code>skipped /Volumes/ext/shop: project kept registered: its volume under /Volumes is not mounted …</code>. Once the volume is back and the directory is really gone, the next <code>gc</code> unregisters it. A project deleted from an ordinary directory with other content under <code>/mnt</code> or <code>/media</code> counts as gone. One that <code>gc</code> keeps although you know it is gone for good (for example <code>/mnt/proj</code> when <code>/mnt</code> itself is a mount): remove it from the <code>"projects"</code> list in <code>~/.bitgit/projects.json</code>; <code>bitgit doctor</code> names the file.</p>
 <p>A project can be moved or copied with its tasks (<code>mv</code>, <code>cp -R</code>). bitgit finds each task's clones inside its task directory, wherever the project now is: <code>done</code> checks and deletes the same clones, and the tasks of a copy are separate from the original's. <code>status</code> run inside a moved project shows its tasks; the next <code>run</code> there registers the new place, and <code>gc</code> unregisters the old one once it is gone.</p>
 <p><code>sync</code> takes the project directory as an argument, so it can keep stores warm from cron or launchd, for example every 15 minutes:</p>

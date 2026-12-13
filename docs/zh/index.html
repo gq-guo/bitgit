@@ -428,7 +428,7 @@ title_prefix = { testing = "[WIP] " }</code></pre></div>
 <p>正文仍然来自 <code>--fill</code>，已有 PR 的标题不会被改。</p>
 
 <h3 id="setup"><code>setup</code> 和 <code>sparse</code> <a class="anchor" href="#setup" aria-label="本节链接">#</a></h3>
-<p><code>setup</code> 在 repo 的模板里执行，模板建立时执行一次，之后每次重建模板再执行。任务 clone 是模板的副本，所以一开始就带着装好的依赖，不额外花时间。两条规则：</p>
+<p><code>setup</code> 在 repo 的模板里执行：模板建立时执行一次，之后每次刷新模板（<code>run</code> 发现它比 <code>[template] max_age</code> 旧，或 <code>sync</code> 发现它落后）或 <code>gc</code> 重建模板时再执行。任务 clone 是模板的副本，所以一开始就带着装好的依赖，不额外花时间。两条规则：</p>
 <ul>
   <li>只放与路径无关的产物，比如 <code>node_modules</code>。记录了绝对路径的目录（如 Python 的 <code>.venv</code>）复制后会失效，要在任务 clone 里自己装。</li>
   <li>产物必须被 repo 的 <code>.gitignore</code> 忽略，否则 <code>done</code> 会把它们当成未提交的文件而拒绝。</li>
@@ -477,7 +477,7 @@ check = true       # daily check for a new release</code></pre></div>
     <tr><td><code>bitgit status [&lt;task&gt;]</code></td><td>列出任务、Store 和模板。</td></tr>
     <tr><td><code>bitgit status --metrics</code></td><td>另加磁盘占用、任务启动耗时、fetch 次数，以及 <code>done</code> 被拦的次数。</td></tr>
     <tr><td><code>bitgit sync [&lt;project&gt;]</code></td><td>立即刷新项目的所有 Store 和模板。</td></tr>
-    <tr><td><code>bitgit gc</code></td><td>增量 repack、重建模板、清理被中断的命令留下的目录。</td></tr>
+    <tr><td><code>bitgit gc</code></td><td>增量 repack、重建需要重建的模板、清理被中断的命令留下的目录。</td></tr>
     <tr><td><code>bitgit doctor [--fix]</code></td><td>检查环境。<code>--fix</code> 修复 bitgit 二进制挪位置后失效的路径和模板设置。</td></tr>
     <tr><td><code>bitgit upgrade [--check]</code></td><td>查最新版本，按安装方式升级。</td></tr>
   </tbody>
@@ -492,6 +492,7 @@ github.com-acme-web: packs 0 -&gt; 1 (0 -&gt; 896 bytes), 1 template(s) rebuilt
 skipped /Users/x/.bitgit/templates/github.com-acme-api: template not rebuilt: no registered project uses it
 skipped /Users/x/.bitgit/templates/.trash-V3THOLe1q51O: being deleted in the background</code></pre></div>
 <p><code>skipped</code> 行只是说明。这里一个模板是 <code>api</code> 加上 <code>sparse</code> 之前建的，已经没有项目在用；另一个目录还在被之前的命令在后台删除。</p>
+<p><code>gc</code> 只在重建会改变磁盘上的东西时才重建模板：模板落后于 Store，模板里有被跟踪的文件被改或被删，或者它的某个对象文件不是 Store 的那一份（刷新时拷进来的对象，或者 Store 的包被重写了）。否则那一行末尾是 <code>1 up to date</code>，<code>--json</code> 把它列在 <code>templates_up_to_date</code> 里。确实想重建（例如让 <code>setup</code> 在干净的模板里重跑）：在没有 <code>run</code> 进行时删掉 <code>~/.bitgit/templates/</code> 下它的目录，下一次 <code>run</code> 会重新建。</p>
 <p><code>gc</code> 只在确定项目目录已经没了时才注销它。暂时访问不到的项目（卷没挂载，或某一级目录没有读权限）保留登记，输出一行说明，例如 <code>skipped /Volumes/ext/shop: project kept registered: its volume under /Volumes is not mounted …</code>。卷挂回来、目录确实没了之后，下一次 <code>gc</code> 再注销。<code>/mnt</code> 或 <code>/media</code> 下有其他内容的普通目录里，项目删掉了就算没了。确定已经不要、<code>gc</code> 却一直保留的项目（例如 <code>/mnt</code> 本身是挂载点、项目在 <code>/mnt/proj</code>）：从 <code>~/.bitgit/projects.json</code> 的 <code>"projects"</code> 列表里删掉它，<code>bitgit doctor</code> 会给出文件路径。</p>
 <p>项目可以连同任务一起移动或复制（<code>mv</code>、<code>cp -R</code>）。bitgit 总是在任务目录里找这个任务的 clone，不管项目现在在哪：<code>done</code> 检查的和删除的是同一批 clone，复制出来的项目里的任务和原项目的互不相干。在移动后的项目里运行 <code>status</code> 能看到它的任务；在那里下一次 <code>run</code> 会登记新位置，旧位置不存在后由 <code>gc</code> 注销。</p>
 <p><code>sync</code> 可以接项目目录作参数，所以能放进 cron 或 launchd 给 Store 预热，比如每 15 分钟一次：</p>

@@ -154,6 +154,31 @@ impl Template {
         matches!((commit(&self.store), commit(&self.dir)), (Ok(a), Ok(b)) if a == b)
     }
 
+    /// Whether `bitgit gc` may skip rebuilding it: at the Store's tip, its
+    /// tracked files as checked out, and every object file (packs, their
+    /// indexes, loose objects) the same file as the Store's at the same
+    /// place, so a rebuild would change nothing on disk. Checked under the
+    /// shared lock, waiting up to `timeout`; any doubt (lock not got, an
+    /// error) is `false`.
+    pub fn up_to_date(&self, timeout: Duration) -> bool {
+        let Ok(_shared) = Lock::acquire(&self.lock, Mode::Shared, timeout) else {
+            return false;
+        };
+        self.exists()
+            && self.at_store_tip()
+            && objects_linked(&self.dir.join(".git/objects"), &self.store.join("objects"))
+                .unwrap_or(false)
+            && Git::new(&self.dir)
+                .args([
+                    "--no-optional-locks",
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=no",
+                ])
+                .read()
+                .is_ok_and(|s| s.is_empty())
+    }
+
     /// Rebuilds the template from scratch (`bitgit gc`): a fresh
     /// `clone --local` hard-links every object from the Store again, where
     /// a refresh fetched copies. Waits up to `timeout` for the exclusive lock
@@ -218,6 +243,39 @@ impl Template {
         }
         res
     }
+}
+
+/// Whether every file under `tpl` (a template's `objects`) is the same
+/// file (device and inode) as the one at the same path under `store`.
+/// `info/` is left out: the Store rewrites its commit-graph on every gc,
+/// and the template's older one only lacks newer commits.
+fn objects_linked(tpl: &Path, store: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    for top in std::fs::read_dir(tpl)? {
+        let top = top?;
+        if top.file_name() == "info" {
+            continue;
+        }
+        let files = match top.file_type()?.is_dir() {
+            true => std::fs::read_dir(top.path())?
+                .map(|e| e.map(|e| e.path()))
+                .collect::<std::io::Result<Vec<_>>>()?,
+            false => vec![top.path()],
+        };
+        for f in files {
+            let ours = f.symlink_metadata()?;
+            let rel = f.strip_prefix(tpl).map_err(std::io::Error::other)?;
+            let theirs = match store.join(rel).symlink_metadata() {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            if !ours.is_file() || (ours.dev(), ours.ino()) != (theirs.dev(), theirs.ino()) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn remove_stale(path: &Path) -> Result<()> {

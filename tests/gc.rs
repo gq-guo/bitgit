@@ -23,6 +23,49 @@ fn pack_inodes(git_dir: &Path) -> BTreeSet<u64> {
         .collect()
 }
 
+/// Object files of a template (`objects/` but `info/`) that are not the
+/// same file as the Store's at the same place.
+fn unlinked_objects(tpl: &Path, store: &Path) -> Vec<PathBuf> {
+    let objects = tpl.join(".git/objects");
+    let mut out = Vec::new();
+    for top in std::fs::read_dir(&objects).unwrap().flatten() {
+        if top.file_name() == "info" || !top.path().is_dir() {
+            continue;
+        }
+        for f in std::fs::read_dir(top.path()).unwrap().flatten() {
+            let rel = f.path().strip_prefix(&objects).unwrap().to_owned();
+            let same = std::fs::metadata(store.join("objects").join(&rel))
+                .is_ok_and(|m| m.ino() == f.metadata().unwrap().ino());
+            if !same {
+                out.push(rel);
+            }
+        }
+    }
+    out
+}
+
+/// Replaces one object file of the template by a copy: it is no longer the
+/// Store's file, so gc must rebuild the template.
+fn copy_one_object(tpl: &Path) {
+    let objects = tpl.join(".git/objects");
+    let f = std::fs::read_dir(&objects)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name() != "info" && e.path().is_dir())
+        .flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten())
+        .map(|e| e.path())
+        .next()
+        .expect("an object file");
+    let tmp = f.with_extension("copy");
+    std::fs::copy(&f, &tmp).unwrap();
+    std::fs::rename(&tmp, &f).unwrap();
+}
+
+/// The template directory's inode: a rebuild puts a new directory in place.
+fn ino(p: &Path) -> u64 {
+    std::fs::metadata(p).unwrap().ino()
+}
+
 /// A task-clone post-checkout hook planted by `setup` in the template: every
 /// `run` then spends `secs` inside `<task>/<repo>.tmp` (checkout happens there).
 fn slow_checkout_setup(secs: u32) -> String {
@@ -76,6 +119,8 @@ fn repack_keeps_task_clones_intact_and_rebuilds_templates() {
             !tpl.is_empty() && tpl.is_subset(&store),
             "{tpl:?} vs {store:?}"
         );
+        let unlinked = unlinked_objects(&env.template(&remote), &env.store(&remote));
+        assert!(unlinked.is_empty(), "{unlinked:?}");
     }
     assert!(
         env.store(&remote)
@@ -87,13 +132,110 @@ fn repack_keeps_task_clones_intact_and_rebuilds_templates() {
     fsck(&third);
     assert_eq!(git(&third, &["rev-parse", "HEAD"]), tip);
 
+    // Nothing changed since: the template is left as it is.
     let human = env.ok(&proj, &["gc"]);
-    let rebuilt = format!("{} template(s) rebuilt", templates.len());
-    assert!(
-        human.contains("packs") && human.contains(&rebuilt),
-        "{human}"
-    );
+    let line = match cow {
+        true => "0 template(s) rebuilt, 1 up to date",
+        false => "0 template(s) rebuilt\n",
+    };
+    assert!(human.contains("packs") && human.contains(line), "{human}");
     assert!(!human.contains("full repack"), "{human}");
+}
+
+/// `gc --json` twice-safe: the repo report of the only repo.
+fn gc_repo(env: &Env, proj: &Path) -> serde_json::Value {
+    let (code, v, err) = env.json(proj, &["gc", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    v["repos"][0].clone()
+}
+
+#[test]
+fn an_up_to_date_template_is_not_rebuilt() {
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let proj = project(&remote.root().join("proj"), &[("api", &remote.url())], None);
+    env.run(&proj, "T-1");
+    if !env.cow() {
+        eprintln!("skipping: volume does not support copy-on-write (no template)");
+        return;
+    }
+    let tpl = env.template(&remote);
+    copy_one_object(&tpl);
+    let repo = gc_repo(&env, &proj);
+    assert_eq!(
+        paths_in(&repo["templates_rebuilt"]),
+        std::slice::from_ref(&tpl)
+    );
+    let built = ino(&tpl);
+
+    for _ in 0..2 {
+        let repo = gc_repo(&env, &proj);
+        assert!(paths_in(&repo["templates_rebuilt"]).is_empty(), "{repo}");
+        assert_eq!(
+            paths_in(&repo["templates_up_to_date"]),
+            std::slice::from_ref(&tpl)
+        );
+        assert_eq!(ino(&tpl), built, "the template was replaced");
+    }
+    assert!(unlinked_objects(&tpl, &env.store(&remote)).is_empty());
+}
+
+/// Each way a template stops being what a rebuild would make: gc rebuilds
+/// it, and afterwards every object file is the Store's.
+#[test]
+fn a_template_that_is_not_up_to_date_is_rebuilt() {
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let proj = project(&remote.root().join("proj"), &[("api", &remote.url())], None);
+    env.run(&proj, "T-1");
+    if !env.cow() {
+        eprintln!("skipping: volume does not support copy-on-write (no template)");
+        return;
+    }
+    let tpl = env.template(&remote);
+    let store = env.store(&remote);
+    let rebuilt = |why: &str| {
+        let before = ino(&tpl);
+        let repo = gc_repo(&env, &proj);
+        assert_eq!(
+            paths_in(&repo["templates_rebuilt"]),
+            std::slice::from_ref(&tpl),
+            "{why}: {repo}"
+        );
+        assert_ne!(ino(&tpl), before, "{why}");
+        let unlinked = unlinked_objects(&tpl, &store);
+        assert!(unlinked.is_empty(), "{why}: {unlinked:?}");
+    };
+
+    // The Store's objects were packed anew: the template still links the
+    // loose objects the Store has deleted.
+    git(&store, &["repack", "-q", "-a", "-d"]);
+    rebuilt("store repacked");
+
+    // The Store moved on without the template (fetched outside sync).
+    let tip = remote.commit("new.txt", "new\n");
+    git(
+        &store,
+        &["fetch", "--quiet", "origin", "+refs/heads/*:refs/heads/*"],
+    );
+    rebuilt("behind the store");
+    assert_eq!(git(&tpl, &["rev-parse", "HEAD"]), tip);
+
+    // A tracked file was deleted or changed in the template (after a gc
+    // that left it alone, so that nothing else calls for a rebuild).
+    let repo = gc_repo(&env, &proj);
+    if !paths_in(&repo["templates_rebuilt"]).is_empty() {
+        gc_repo(&env, &proj); // that one packed the fetch: settled now
+    }
+    let repo = gc_repo(&env, &proj);
+    assert_eq!(
+        paths_in(&repo["templates_up_to_date"]),
+        std::slice::from_ref(&tpl),
+        "{repo}"
+    );
+    std::fs::remove_file(tpl.join("new.txt")).unwrap();
+    rebuilt("file deleted");
+    assert!(tpl.join("new.txt").is_file());
 }
 
 #[test]
@@ -302,6 +444,9 @@ fn concurrent_run_and_gc_do_not_break_each_other() {
         Some(&setup),
     );
     let first = env.run(&proj, "T-0"); // builds the template with the hook
+    if let Some(tpl) = env.template_named(&remote, "") {
+        copy_one_object(&tpl); // so that gc rebuilds it under the run
+    }
 
     let mut cmd = env.cmd(&proj, &["run", "--task", "T-1", "--json"]);
     // Without copy-on-write there is no template and `setup` is not run in
@@ -407,6 +552,7 @@ fn one_failing_repo_does_not_stop_the_others() {
     } else {
         vec![]
     };
+    // Rebuilt: gc packed the Store's loose objects the template linked.
     assert_eq!(paths_in(&ok["templates_rebuilt"]), templates);
     assert!(v["failures"].as_array().unwrap().len() == 1, "{v}");
 }

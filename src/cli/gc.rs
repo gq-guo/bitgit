@@ -1,6 +1,6 @@
 //! `bitgit gc`: per Store an incremental repack and
 //! commit-graph update under the exclusive store lock, then a rebuild of its
-//! templates; afterwards removal of leftovers and of registered projects
+//! templates that are not up to date ([`Template::up_to_date`]); afterwards removal of leftovers and of registered projects
 //! that no longer exist.
 //!
 //! Never runs `git gc` and never rewrites the `.keep` base pack: a full
@@ -67,6 +67,8 @@ struct RepoReport {
     incremental_ratio: Option<f64>,
     full_repack_suggested: bool,
     templates_rebuilt: Vec<PathBuf>,
+    /// Not rebuilt: a rebuild would change nothing on disk.
+    templates_up_to_date: Vec<PathBuf>,
     error: Option<String>,
 }
 
@@ -143,6 +145,7 @@ fn collect(paths: &Paths, config: &Config, report: &mut Report) -> Result<()> {
             incremental_ratio: None,
             full_repack_suggested: false,
             templates_rebuilt: Vec::new(),
+            templates_up_to_date: Vec::new(),
             error: None,
         };
         let res = gc_store(paths, &store, &specs, &upload_pack, &mut r, &mut skipped);
@@ -265,7 +268,9 @@ fn gc_store(
             });
             continue;
         };
-        if tpl.rebuild(&common::clone_config(spec, upload_pack), REBUILD_WAIT)? {
+        if tpl.up_to_date(REBUILD_WAIT) {
+            r.templates_up_to_date.push(tpl.dir);
+        } else if tpl.rebuild(&common::clone_config(spec, upload_pack), REBUILD_WAIT)? {
             r.templates_rebuilt.push(tpl.dir);
         } else {
             skipped.push(Skip {
@@ -623,8 +628,12 @@ fn print_human(r: &Report) {
         let (Some(b), Some(a)) = (repo.packs_before, repo.packs_after) else {
             continue;
         };
+        let current = match repo.templates_up_to_date.len() {
+            0 => String::new(),
+            n => format!(", {n} up to date"),
+        };
         println!(
-            "{}: packs {} -> {} ({} -> {} bytes), {} template(s) rebuilt",
+            "{}: packs {} -> {} ({} -> {} bytes), {} template(s) rebuilt{current}",
             repo.id,
             b.count,
             a.count,
