@@ -520,7 +520,7 @@ upgrade  cargo install --locked --path /Users/x/src/bitgit</code></pre></div>
 <div class="table-wrap"><table>
   <thead><tr><th>Installed with</th><th><code>bitgit upgrade</code> runs</th></tr></thead>
   <tbody>
-    <tr><td>Homebrew</td><td><code>brew upgrade bitgit</code></td></tr>
+    <tr><td>Homebrew</td><td><code>brew upgrade bitgit</code>. If Homebrew's tap index is older than the release, so brew answers “already installed”, it runs <code>brew update</code> and retries the upgrade once.</td></tr>
     <tr><td><code>cargo install --git</code></td><td><code>cargo install --locked --git https://github.com/gq-guo/bitgit.git --tag &lt;new tag&gt;</code></td></tr>
     <tr><td>A source checkout</td><td><code>cargo install --locked --path &lt;checkout&gt;</code>. If the checkout has no new commits, it stops and tells you to <code>git pull</code> first.</td></tr>
     <tr><td>A prebuilt package installed by hand</td><td>Nothing. It reports the new version; download its package the same way as before.</td></tr>

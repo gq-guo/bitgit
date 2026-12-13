@@ -514,6 +514,166 @@ fn homebrew_upgrade_runs_brew_then_repairs_git_config() {
     git(&clone, &["fetch", "--quiet", "origin"]);
 }
 
+/// A fake `brew` whose tap index predates the release: `upgrade` prints
+/// nothing and changes nothing (Homebrew's "already installed"), until
+/// `update` refreshes the index; then `upgrade` installs the next version.
+/// `update_status` is the exit status `update` reports.
+fn fake_brew_with_a_stale_tap(prefix: &Path, log: &Path, update_status: u8) -> TestDir {
+    let dir = TestDir::new();
+    let tap = log.with_extension("updated");
+    let script = format!(
+        "#!/bin/sh\necho \"$@\" >> '{log}'\nset -e\ncd '{p}'\n\
+         if [ \"$1\" = update ]; then touch '{tap}'; exit {update_status}; fi\n\
+         [ -f '{tap}' ] || exit 0\n\
+         mkdir -p Cellar/bitgit/{new}/bin\n\
+         cp Cellar/bitgit/{old}/bin/bitgit Cellar/bitgit/{new}/bin/bitgit\n\
+         ln -sfn ../Cellar/bitgit/{new}/bin/bitgit bin/bitgit\n\
+         rm -rf Cellar/bitgit/{old}\n",
+        log = log.display(),
+        tap = tap.display(),
+        p = prefix.display(),
+        update_status = update_status,
+        old = cur(),
+        new = up(1)
+    );
+    let path = dir.path().join("brew");
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+/// A fake `brew` whose formula never has the release: every call succeeds
+/// and changes nothing.
+fn fake_brew_without_the_release(log: &Path) -> TestDir {
+    let dir = TestDir::new();
+    let script = format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display());
+    let path = dir.path().join("brew");
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+#[test]
+fn homebrew_upgrade_refreshes_a_stale_tap_and_retries() {
+    let f = fx(&[tag(&cur()), tag(&up(1))]);
+    let (prefix, cellar_bin) = homebrew(f.remote.root(), &cur());
+    let log = f.remote.root().join("brew.log");
+    let brew = fake_brew_with_a_stale_tap(&prefix, &log, 0);
+    let path = format!(
+        "{}:{}",
+        brew.path().display(),
+        path_with(&prefix.join("bin"))
+    );
+    let run = |args: &[&str]| {
+        f.cmd_with("bitgit", args)
+            .env("PATH", &path)
+            .output()
+            .unwrap()
+    };
+
+    let out = run(&["upgrade"]);
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        stderr(&out),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!("Homebrew's tap index has no {}", up(1))),
+        "{err}"
+    );
+    assert!(err.contains("bitgit: running: brew update"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "upgrade bitgit\nupdate\nupgrade bitgit\n",
+        "the upgrade runs again only after the tap is refreshed"
+    );
+    assert!(!cellar_bin.exists(), "the retry removed the old version");
+    let link = prefix.join("bin/bitgit");
+    assert!(
+        link.canonicalize()
+            .unwrap()
+            .starts_with(prefix.join(format!("Cellar/bitgit/{}", up(1)))),
+        "bin/bitgit points at the new version"
+    );
+}
+
+#[test]
+fn homebrew_upgrade_retries_when_brew_update_fails_but_refreshes() {
+    let f = fx(&[tag(&cur()), tag(&up(1))]);
+    let (prefix, cellar_bin) = homebrew(f.remote.root(), &cur());
+    let log = f.remote.root().join("brew.log");
+    // `brew update` can report failure over another tap and still refresh
+    // this one; the retry decides whether the release came in.
+    let brew = fake_brew_with_a_stale_tap(&prefix, &log, 1);
+    let path = format!(
+        "{}:{}",
+        brew.path().display(),
+        path_with(&prefix.join("bin"))
+    );
+    let run = |args: &[&str]| {
+        f.cmd_with("bitgit", args)
+            .env("PATH", &path)
+            .output()
+            .unwrap()
+    };
+
+    let out = run(&["upgrade"]);
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        stderr(&out),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("warning: brew update failed") && err.contains("trying brew upgrade anyway"),
+        "{err}"
+    );
+    assert!(!cellar_bin.exists(), "the retry removed the old version");
+}
+
+#[test]
+fn homebrew_upgrade_reports_a_tap_that_never_gets_the_release() {
+    let f = fx(&[tag(&cur()), tag(&up(1))]);
+    let (prefix, cellar_bin) = homebrew(f.remote.root(), &cur());
+    let log = f.remote.root().join("brew.log");
+    let brew = fake_brew_without_the_release(&log);
+    let path = format!(
+        "{}:{}",
+        brew.path().display(),
+        path_with(&prefix.join("bin"))
+    );
+    let run = |args: &[&str]| {
+        f.cmd_with("bitgit", args)
+            .env("PATH", &path)
+            .output()
+            .unwrap()
+    };
+
+    let out = run(&["upgrade"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!(
+            "Homebrew still has bitgit {}, not {}",
+            cur(),
+            up(1)
+        )),
+        "{err}"
+    );
+    assert!(
+        err.contains("hint: brew update && brew upgrade bitgit"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "upgrade bitgit\nupdate\nupgrade bitgit\n"
+    );
+    assert!(cellar_bin.exists(), "nothing was upgraded");
+}
+
 #[test]
 fn install_detection() {
     let d = TestDir::new();

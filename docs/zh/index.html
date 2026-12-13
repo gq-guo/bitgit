@@ -520,7 +520,7 @@ upgrade  cargo install --locked --path /Users/x/src/bitgit</code></pre></div>
 <div class="table-wrap"><table>
   <thead><tr><th>安装方式</th><th><code>bitgit upgrade</code> 执行</th></tr></thead>
   <tbody>
-    <tr><td>Homebrew</td><td><code>brew upgrade bitgit</code></td></tr>
+    <tr><td>Homebrew</td><td><code>brew upgrade bitgit</code>。如果 Homebrew 的 tap 索引比新版本旧（brew 回答 “already installed”），它会先跑 <code>brew update</code>，再重试一次升级。</td></tr>
     <tr><td><code>cargo install --git</code></td><td><code>cargo install --locked --git https://github.com/gq-guo/bitgit.git --tag &lt;new tag&gt;</code></td></tr>
     <tr><td>源码目录</td><td><code>cargo install --locked --path &lt;checkout&gt;</code>。源码目录没有新提交时会停下，提示先 <code>git pull</code>。</td></tr>
     <tr><td>手工安装的预编译包</td><td>不执行。只报告新版本，按原来的方式下载新包。</td></tr>

@@ -58,6 +58,24 @@ fn manual(url: &str, latest: Version) -> String {
     )
 }
 
+/// Runs one upgrade command, printing it first, as a failure the user can
+/// try again by hand.
+fn run_command(argv: &[String]) -> Result<()> {
+    let command = argv.join(" ");
+    diag::info(format!("running: {command}"));
+    let status = Command::new(&argv[0])
+        .args(&argv[1..])
+        .status()
+        .map_err(|e| Error::new(format!("cannot run {}: {e}", argv[0]), command.clone()))?;
+    if !status.success() {
+        return Err(Error::new(
+            format!("{command} failed ({status})"),
+            command.clone(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn run(args: Args) -> Result<()> {
     let paths = Paths::from_env().hint("set BITGIT_HOME to an absolute path")?;
     let settings = update::Settings::load(&paths).map_err(|e| Error::new(e, "bitgit doctor"))?;
@@ -145,16 +163,45 @@ pub fn run(args: Args) -> Result<()> {
 
     // Resolve before upgrading: a Homebrew upgrade removes this binary.
     let stable = update::stable_exe().ok();
-    diag::info(format!("running: {command}"));
-    let status = Command::new(&argv[0])
-        .args(&argv[1..])
-        .status()
-        .map_err(|e| Error::new(format!("cannot run {}: {e}", argv[0]), command.clone()))?;
-    if !status.success() {
-        return Err(Error::new(
-            format!("{command} failed ({status})"),
-            command.clone(),
-        ));
+    run_command(&argv)?;
+
+    // A Homebrew tap is a git clone, and `brew upgrade` reads it as of the
+    // last `brew update`. Homebrew throttles that refresh, so a tap fetched
+    // before the release makes `brew upgrade bitgit` answer "already
+    // installed" and still exit 0. `bin/bitgit` then still points at the old
+    // keg: refresh the tap, and try the upgrade once more.
+    if plan.install == Install::Homebrew {
+        let installed = || {
+            stable
+                .as_deref()?
+                .canonicalize()
+                .ok()
+                .and_then(|p| update::keg_version(&p))
+        };
+        if installed().is_some_and(|v| v < latest) {
+            diag::info(format!("Homebrew's tap index has no {latest} yet"));
+            let refresh = ["brew".to_string(), "update".to_string()];
+            let refreshed = match run_command(&refresh) {
+                Ok(()) => true,
+                Err(e) => {
+                    diag::warn(format!("{}; trying brew upgrade anyway", e.reason));
+                    false
+                }
+            };
+            run_command(&argv)?;
+            if let Some(have) = installed().filter(|v| *v < latest) {
+                let reason = if refreshed {
+                    format!(
+                        "Homebrew still has bitgit {have}, not {latest}; its tap formula may not have the release yet"
+                    )
+                } else {
+                    format!(
+                        "cannot refresh Homebrew's tap index, and it still has bitgit {have}, not {latest}"
+                    )
+                };
+                return Err(Error::new(reason, "brew update && brew upgrade bitgit"));
+            }
+        }
     }
 
     // Same repair as `doctor --fix`, by the new binary.

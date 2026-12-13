@@ -332,6 +332,20 @@ pub fn in_cellar(p: &Path) -> bool {
     cellar_prefix(p).is_some()
 }
 
+/// The formula version of the keg `real` resolves to, from the `<version>` in
+/// `<prefix>/Cellar/bitgit/<version>/`: `None` for anything that is not a
+/// `bitgit` keg, or whose keg name is not a release version. A Homebrew
+/// revision such as `0.2.0_1` reads as its release version, `0.2.0`.
+pub fn keg_version(real: &Path) -> Option<Version> {
+    let comps: Vec<Component> = real.components().collect();
+    let i = comps.iter().position(|c| c.as_os_str() == "Cellar")?;
+    if comps.get(i + 1)?.as_os_str() != "bitgit" {
+        return None;
+    }
+    let name = comps.get(i + 2)?.as_os_str().to_str()?;
+    Version::parse(name.split_once('_').map_or(name, |(v, _)| v))
+}
+
 /// The path git config should record for the executable whose resolved path
 /// is `real`, given how it was started (`argv0`, `PATH`, `cwd`):
 ///
@@ -519,6 +533,31 @@ mod tests {
             "cargo install --locked --git https://github.com/gq-guo/bitgit.git --tag v0.2.0"
         );
         assert_eq!(cmd(&Install::Unknown), None);
+    }
+
+    #[test]
+    fn keg_version_reads_the_cellar_version() {
+        let keg = |p: &str| keg_version(Path::new(p));
+        assert_eq!(
+            keg("/opt/homebrew/Cellar/bitgit/0.2.0/bin/bitgit"),
+            Some(Version(0, 2, 0))
+        );
+        assert_eq!(
+            keg("/opt/homebrew/Cellar/bitgit/0.2.0_1/bin/bitgit"),
+            Some(Version(0, 2, 0)),
+            "a formula revision is not part of the release version"
+        );
+        assert_eq!(keg("/opt/homebrew/bin/bitgit"), None, "not a keg");
+        assert_eq!(
+            keg("/opt/homebrew/Cellar/other/0.2.0/bin/other"),
+            None,
+            "not bitgit's keg"
+        );
+        assert_eq!(
+            keg("/opt/homebrew/Cellar/bitgit/HEAD-abc/bin/bitgit"),
+            None,
+            "not a release version"
+        );
     }
 
     #[test]
