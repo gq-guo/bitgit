@@ -269,41 +269,92 @@ mod tests {
         assert!(line.contains("\"repo\":\"github.com-org-api\",\"event\":\"upload_pack\""));
     }
 
-    #[test]
-    fn the_log_rotates_past_its_size_and_both_parts_are_read() {
-        let dir = TestDir::new();
-        let log = dir.path().join("logs").join(FILE_NAME);
-        let id = RepoId::parse("github.com-org-api").unwrap();
-        let ev = |ms| Event {
+    fn run_event(id: &RepoId, ms: u64) -> Event {
+        Event {
             ts: Local::now().fixed_offset(),
             repo: id.clone(),
             kind: Kind::Run {
                 ms,
                 path: RunPath::Cow,
             },
-        };
-        let line = serde_json::to_vec(&ev(0)).unwrap().len() as u64 + 1;
-        // Rotates on the write that takes it past three lines.
-        for ms in 0..4 {
-            append(&log, &ev(ms), 3 * line).unwrap();
         }
-        assert!(!log.exists());
-        assert_eq!(read(&rotated(&log)).unwrap().0.len(), 4);
-        append(&log, &ev(4), 3 * line).unwrap();
-        let (all, skipped) = read_all(&log).unwrap();
-        let ms: Vec<u64> = all
+    }
+
+    fn run_ms(events: &[Event]) -> Vec<u64> {
+        events
             .iter()
             .map(|e| match e.kind {
                 Kind::Run { ms, .. } => ms,
                 _ => unreachable!(),
             })
-            .collect();
-        assert_eq!((ms, skipped), (vec![0, 1, 2, 3, 4], 0));
-        // The next rotation replaces the older part.
-        for ms in 5..8 {
-            append(&log, &ev(ms), 3 * line).unwrap();
+            .collect()
+    }
+
+    /// Appends events numbered from `from` until a write rotates the log;
+    /// returns the number after the last one written. A write past the size
+    /// may find the rotation lock busy and leave it to a later write: a
+    /// child that another thread is forking holds a copy of the lock's
+    /// descriptor until it execs.
+    fn append_until_rotated(log: &Path, id: &RepoId, from: u64, max: u64) -> u64 {
+        for ms in from..from + 100 {
+            append(log, &run_event(id, ms), max).unwrap();
+            if !log.exists() {
+                return ms + 1;
+            }
         }
-        assert_eq!(read_all(&log).unwrap().0.len(), 4);
+        panic!("the log never rotated");
+    }
+
+    #[test]
+    fn the_log_rotates_past_its_size_and_both_parts_are_read() {
+        let dir = TestDir::new();
+        let log = dir.path().join("logs").join(FILE_NAME);
+        let id = RepoId::parse("github.com-org-api").unwrap();
+        let line = serde_json::to_vec(&run_event(&id, 0)).unwrap().len() as u64 + 1;
+        let max = 3 * line;
+        // Rotates on a write that takes it past three lines (the fourth,
+        // unless the lock was busy then).
+        let n = append_until_rotated(&log, &id, 0, max);
+        assert!(n >= 4, "rotated at {n} lines");
+        assert_eq!(
+            run_ms(&read(&rotated(&log)).unwrap().0),
+            (0..n).collect::<Vec<_>>()
+        );
+        append(&log, &run_event(&id, n), max).unwrap();
+        let (all, skipped) = read_all(&log).unwrap();
+        assert_eq!((run_ms(&all), skipped), ((0..=n).collect(), 0));
+        // The next rotation replaces the older part.
+        let m = append_until_rotated(&log, &id, n + 1, max);
+        assert_eq!(
+            run_ms(&read_all(&log).unwrap().0),
+            (n..m).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_rotation_skipped_while_the_lock_is_held_happens_on_a_later_write() {
+        let dir = TestDir::new();
+        let log = dir.path().join("logs").join(FILE_NAME);
+        let id = RepoId::parse("github.com-org-api").unwrap();
+        let line = serde_json::to_vec(&run_event(&id, 0)).unwrap().len() as u64 + 1;
+        let held = crate::lock::Lock::try_acquire(
+            rotated(&log).with_extension("lock"),
+            crate::lock::Mode::Exclusive,
+        )
+        .unwrap()
+        .unwrap();
+        for ms in 0..5 {
+            append(&log, &run_event(&id, ms), 3 * line).unwrap();
+        }
+        assert_eq!(read(&log).unwrap().0.len(), 5, "rotated under a held lock");
+        drop(held);
+        // A write after the release rotates (a later one if a forked child
+        // still holds a copy of the lock now).
+        let m = append_until_rotated(&log, &id, 5, 3 * line);
+        assert_eq!(
+            run_ms(&read(&rotated(&log)).unwrap().0),
+            (0..m).collect::<Vec<_>>()
+        );
     }
 
     #[test]
