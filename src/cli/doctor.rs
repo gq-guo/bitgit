@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use super::{common, gc};
+use super::{common, gc, skill};
 use crate::config::{Config, projects};
 use crate::error::{Error, HintExt, Result};
 use crate::fsprobe;
@@ -123,6 +123,7 @@ pub fn run(args: Args) -> Result<()> {
     check_template_config(&templates, args.fix, &mut out);
     check_residue(&paths, &projects, &mut out);
     check_gh(&mut out);
+    check_skill(args.fix, &mut out);
     check_update(&paths, &mut out);
 
     let report = Report { checks: out };
@@ -179,14 +180,26 @@ fn git_version(s: &str) -> Option<(u32, u32)> {
 fn check_fs(paths: &Paths, out: &mut Vec<Finding>) {
     let home = paths.home();
     if !home.is_dir() {
-        out.push(
-            finding(
-                "filesystem",
-                Status::Warn,
-                "BITGIT_HOME does not exist yet (bitgit run creates it); not probed",
-            )
-            .at(home),
-        );
+        // Nothing to cache in yet: probe the directory `run` will create it in.
+        let base = home.ancestors().skip(1).find(|a| a.is_dir());
+        match base.map(|b| (b, fsprobe::probe_cow(b))) {
+            Some((b, Ok(cow))) => {
+                let note = format!(
+                    " (probed in {}: BITGIT_HOME does not exist yet)",
+                    b.display()
+                );
+                out.push(cow_finding(cow, &note).at(b));
+                out.push(hard_link_finding(b, &note));
+            }
+            _ => out.push(
+                finding(
+                    "filesystem",
+                    Status::Warn,
+                    "BITGIT_HOME does not exist yet (bitgit run creates it); not probed",
+                )
+                .at(home),
+            ),
+        }
         return;
     }
     // `run` probes in templates/; same device as the home in practice.
@@ -200,41 +213,53 @@ fn check_fs(paths: &Paths, out: &mut Vec<Finding>) {
             .get(&dev.to_string())
             .map(|p| p.cow)
     });
-    out.push(match fsprobe::cow_supported(paths, &dir, true) {
-        Ok(cow) => {
-            let note = match cached {
-                Some(c) if c != cow => format!(" (cached result was {c}; cache corrected)"),
-                _ => String::new(),
-            };
-            if cow {
-                finding("filesystem", Status::Ok, format!("copy-on-write supported{note}"))
-            } else {
-                finding(
-                    "filesystem",
-                    Status::Warn,
-                    format!("copy-on-write not supported{note}: task clones use clone --local, one worktree copy per task"),
-                )
-                .hint("for large repos, set sparse = [\"<dir>\", ...] in .bitgit.toml to check out fewer files")
-            }
-        }
-        Err(e) => finding(
-            "filesystem",
-            Status::Fail,
-            format!("copy-on-write probe failed: {}", e.reason),
-        ),
-    }
-    .at(&dir));
     out.push(
-        match hard_link_works(home) {
-            Ok(()) => finding("filesystem", Status::Ok, "hard links work"),
+        match fsprobe::cow_supported(paths, &dir, true) {
+            Ok(cow) => {
+                let note = match cached {
+                    Some(c) if c != cow => format!(" (cached result was {c}; cache corrected)"),
+                    _ => String::new(),
+                };
+                cow_finding(cow, &note)
+            }
             Err(e) => finding(
                 "filesystem",
                 Status::Fail,
-                format!("hard links do not work ({e}): clone --local would copy every object"),
+                format!("copy-on-write probe failed: {}", e.reason),
             ),
         }
-        .at(home),
+        .at(&dir),
     );
+    out.push(hard_link_finding(home, ""));
+}
+
+fn cow_finding(cow: bool, note: &str) -> Finding {
+    if cow {
+        finding(
+            "filesystem",
+            Status::Ok,
+            format!("copy-on-write supported{note}"),
+        )
+    } else {
+        finding(
+            "filesystem",
+            Status::Warn,
+            format!("copy-on-write not supported{note}: task clones use clone --local, one worktree copy per task"),
+        )
+        .hint("for large repos, set sparse = [\"<dir>\", ...] in .bitgit.toml to check out fewer files")
+    }
+}
+
+fn hard_link_finding(dir: &Path, note: &str) -> Finding {
+    match hard_link_works(dir) {
+        Ok(()) => finding("filesystem", Status::Ok, format!("hard links work{note}")),
+        Err(e) => finding(
+            "filesystem",
+            Status::Fail,
+            format!("hard links do not work ({e}){note}: clone --local would copy every object"),
+        ),
+    }
+    .at(dir)
 }
 
 fn hard_link_works(dir: &Path) -> std::io::Result<()> {
@@ -337,11 +362,15 @@ fn check_upload_pack(
         Ok(())
     };
     let mut good = 0;
-    for dir in templates.iter().chain(clones) {
-        let value = Git::new(dir)
+    let dirs: Vec<&PathBuf> = templates.iter().chain(clones).collect();
+    // Reads in parallel; any --fix runs after, one repository at a time.
+    let values = common::parallel(&dirs, |dir| {
+        Git::new(dir)
             .args(["config", "--get", "remote.origin.uploadpack"])
             .read()
-            .unwrap_or_default();
+            .unwrap_or_default()
+    });
+    for (dir, value) in dirs.into_iter().zip(values) {
         let problem = if value.is_empty() {
             finding(
                 "uploadpack",
@@ -434,9 +463,12 @@ fn is_executable(path: &Path) -> bool {
 fn check_template_config(templates: &[PathBuf], fix: bool, out: &mut Vec<Finding>) {
     const WANT: [(&str, &str); 2] = [("core.checkStat", "minimal"), ("core.trustctime", "false")];
     let mut good = 0;
-    for dir in templates {
+    let configured = common::parallel(templates, |dir| {
         let get = |key| Git::new(dir).args(["config", "--get", key]).read().ok();
-        if WANT.iter().all(|(k, v)| get(*k).as_deref() == Some(*v)) {
+        WANT.iter().all(|(k, v)| get(*k).as_deref() == Some(*v))
+    });
+    for (dir, ok) in templates.iter().zip(configured) {
+        if ok {
             good += 1;
             continue;
         }
@@ -544,7 +576,16 @@ fn check_gh(out: &mut Vec<Finding>) {
         })
         .unwrap_or_default();
     out.push(match found {
-        Some(p) => finding("gh", Status::Ok, "gh found").at(&p),
+        Some(p) => match gh_logged_in(&p) {
+            Ok(()) => finding("gh", Status::Ok, "gh found, logged in").at(&p),
+            Err(why) => finding(
+                "gh",
+                Status::Warn,
+                format!("gh is not logged in ({why}): only bitgit done --pr needs it"),
+            )
+            .at(&p)
+            .hint("gh auth login"),
+        },
         None => finding(
             "gh",
             Status::Warn,
@@ -552,6 +593,109 @@ fn check_gh(out: &mut Vec<Finding>) {
         )
         .hint("install the GitHub CLI (gh)"),
     });
+}
+
+/// The bundled agent skill in each known skills directory that exists.
+fn check_skill(fix: bool, out: &mut Vec<Finding>) {
+    let dirs = skill::home_dir()
+        .map(|h| skill::known_dirs(&h))
+        .unwrap_or_default();
+    if dirs.is_empty() {
+        out.push(
+            finding(
+                "skill",
+                Status::Ok,
+                "no known agent skills directory exists in the home directory",
+            )
+            .hint("bitgit skill install --dir <skills-dir>"),
+        );
+    }
+    for dir in dirs {
+        let at = dir.join("bitgit");
+        let f = match skill::state(&dir) {
+            skill::State::Current => finding("skill", Status::Ok, "bitgit skill up to date"),
+            skill::State::Symlink(to) if at.join("SKILL.md").is_file() => finding(
+                "skill",
+                Status::Ok,
+                format!(
+                    "bitgit skill is a link to {} (follows its source)",
+                    to.display()
+                ),
+            ),
+            skill::State::Symlink(to) => finding(
+                "skill",
+                Status::Warn,
+                format!(
+                    "bitgit skill is a link to {}, which has no SKILL.md",
+                    to.display()
+                ),
+            )
+            .hint(format!(
+                "rm {}; bitgit skill install",
+                common::shell_quote(&at.to_string_lossy())
+            )),
+            skill::State::Missing => {
+                finding("skill", Status::Warn, "bitgit skill is not installed here")
+                    .hint("bitgit skill install")
+            }
+            skill::State::Stale => finding(
+                "skill",
+                Status::Warn,
+                "bitgit skill differs from this bitgit's: agents follow old instructions",
+            )
+            .hint("bitgit doctor --fix")
+            .fix(fix, || {
+                skill::write(&dir).map_err(|e| Error::new(e.to_string(), "bitgit skill install"))
+            }),
+            skill::State::Foreign => finding(
+                "skill",
+                Status::Warn,
+                "bitgit/ here is not the skill bitgit installs",
+            )
+            .hint("look at it; to replace it: bitgit skill install --force"),
+        };
+        out.push(f.at(&at));
+    }
+}
+
+/// `gh auth status` on `gh`, killed after a few seconds (it asks GitHub).
+fn gh_logged_in(gh: &Path) -> std::result::Result<(), String> {
+    use std::process::{Command, Stdio};
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+    let child = Command::new(gh)
+        .args(["auth", "status"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(child.wait_with_output()));
+    match rx.recv_timeout(LIMIT) {
+        Ok(Ok(o)) if o.status.success() => Ok(()),
+        Ok(Ok(o)) => {
+            let text = String::from_utf8_lossy(if o.stderr.is_empty() {
+                &o.stdout
+            } else {
+                &o.stderr
+            })
+            .into_owned();
+            let line = text.lines().map(str::trim).find(|l| !l.is_empty());
+            Err(format!("gh auth status: {}", line.unwrap_or("failed")))
+        }
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => {
+            // SAFETY: kill(2) of the child we started, which has not exited yet.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+            Err(format!(
+                "gh auth status gave no answer in {}s",
+                LIMIT.as_secs()
+            ))
+        }
+    }
 }
 
 /// One line on the update check: off, not checked yet, up to

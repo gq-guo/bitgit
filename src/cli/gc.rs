@@ -69,6 +69,8 @@ struct RepoReport {
     templates_rebuilt: Vec<PathBuf>,
     /// Not rebuilt: a rebuild would change nothing on disk.
     templates_up_to_date: Vec<PathBuf>,
+    /// Bytes of `objects/pack/tmp_*` files deleted (partial packs of killed fetches).
+    tmp_pack_bytes: u64,
     error: Option<String>,
 }
 
@@ -106,9 +108,19 @@ pub fn run(args: Args) -> Result<()> {
     }
     Err(Error::new(
         format!("gc failed for {} item(s)", report.failures.len()),
-        "bitgit doctor",
+        "fix the causes below (or see bitgit doctor), then rerun bitgit gc",
     )
     .with_detail(report.failures.join("\n")))
+}
+
+/// One failure for the report: its reason, hint and detail, as
+/// `common::partial_failure` lists them.
+fn failure(name: impl std::fmt::Display, e: &Error) -> String {
+    let mut s = format!("{name}: {}\n  hint: {}", e.reason, e.hint);
+    if let Some(d) = &e.detail {
+        s.push_str(&format!("\n  {}", d.trim_end().replace('\n', "\n  ")));
+    }
+    s
 }
 
 fn collect(paths: &Paths, config: &Config, report: &mut Report) -> Result<()> {
@@ -146,6 +158,7 @@ fn collect(paths: &Paths, config: &Config, report: &mut Report) -> Result<()> {
             full_repack_suggested: false,
             templates_rebuilt: Vec::new(),
             templates_up_to_date: Vec::new(),
+            tmp_pack_bytes: 0,
             error: None,
         };
         let res = gc_store(paths, &store, &specs, &upload_pack, &mut r, &mut skipped);
@@ -154,7 +167,7 @@ fn collect(paths: &Paths, config: &Config, report: &mut Report) -> Result<()> {
     for (mut r, skipped, err) in done {
         report.skipped.extend(skipped);
         if let Some(e) = err {
-            report.failures.push(format!("{}: {}", r.id, e.reason));
+            report.failures.push(failure(&r.id, &e));
             r.error = Some(e.reason);
         }
         report.repos.push(r);
@@ -167,9 +180,7 @@ fn collect(paths: &Paths, config: &Config, report: &mut Report) -> Result<()> {
                 path: res.path,
                 reason,
             }),
-            Err(e) => report
-                .failures
-                .push(format!("{}: {}", res.path.display(), e.reason)),
+            Err(e) => report.failures.push(failure(res.path.display(), &e)),
         }
     }
     report
@@ -231,6 +242,8 @@ fn gc_store(
 ) -> Result<()> {
     {
         let _lock = Lock::acquire(store.lock_path(), Mode::Exclusive, DEFAULT_LOCK_TIMEOUT)?;
+        // Nothing can be writing them: fetches into the Store hold this lock.
+        r.tmp_pack_bytes = remove_tmp_packs(store.path())?;
         r.packs_before = Some(packs(store.path())?.0);
         Git::new(store.path())
             .args(["repack", "-q", "--geometric=2", "-d"])
@@ -301,6 +314,22 @@ fn packs(repo: &Path) -> Result<(Packs, u64)> {
         }
     }
     Ok((all, kept))
+}
+
+/// Deletes `objects/pack/tmp_*` (`tmp_pack_*`, `tmp_idx_*`, `tmp_rev_*`):
+/// what a fetch killed mid-transfer leaves; `repack -d` never removes them.
+/// Returns the bytes freed.
+fn remove_tmp_packs(repo: &Path) -> Result<u64> {
+    let mut freed = 0;
+    for e in entries(&repo.join("objects").join("pack")) {
+        if e.is_dir || !e.name.starts_with("tmp_") {
+            continue;
+        }
+        let len = std::fs::symlink_metadata(&e.path)?.len();
+        std::fs::remove_file(&e.path)?;
+        freed += len;
+    }
+    Ok(freed)
 }
 
 fn is_variant(v: &str) -> bool {
@@ -377,14 +406,21 @@ pub(super) fn residue(paths: &Paths, projects: &[PathBuf]) -> Vec<Residue> {
             if !taskclone::present(&task.manifest_path()).unwrap_or(false) {
                 continue;
             }
-            // A repo may itself be named `x.tmp`; never take it for staging.
-            let repos: Vec<String> = TaskManifest::load(&task.manifest_path())
-                .map(|m| m.repos.into_iter().map(|r| r.name).collect())
-                .unwrap_or_default();
+            // Unloadable manifest: no `.tmp` is provably staging, keep them all.
+            let repos: Option<Vec<String>> =
+                TaskManifest::load(&task.manifest_path()).ok().map(|m| {
+                    m.repos
+                        .into_iter()
+                        .flat_map(|r| {
+                            let dir = r.path.file_name().map(|f| f.to_string_lossy().into_owned());
+                            std::iter::once(r.name).chain(dir)
+                        })
+                        .collect()
+                });
             for f in entries(&e.path) {
                 let staging = f.is_dir
                     && (f.name.starts_with(".trash-")
-                        || (f.name.ends_with(".tmp") && !repos.contains(&f.name)));
+                        || repos.as_deref().is_some_and(|r| is_staging(&f.name, r)));
                 if staging || (!f.is_dir && f.name.starts_with(manifest::TEMP_PREFIX)) {
                     push(f.path, Guard::Lock(task.lock_path()));
                 }
@@ -392,6 +428,13 @@ pub(super) fn residue(paths: &Paths, projects: &[PathBuf]) -> Vec<Residue> {
         }
     }
     out
+}
+
+/// `<repo>.tmp` for a repo of the task, and not itself a repo (`x.tmp`):
+/// `done`'s rule (`foreign_entries`), so any other `.tmp` is the user's.
+fn is_staging(name: &str, repos: &[String]) -> bool {
+    let is_repo = |n: &str| repos.iter().any(|r| r == n);
+    name.strip_suffix(".tmp").is_some_and(is_repo) && !is_repo(name)
 }
 
 /// Deletes the lock files (`task-<key>.lock`, `task-<key>.manifest.lock`)
@@ -641,6 +684,12 @@ fn print_human(r: &Report) {
             a.bytes,
             repo.templates_rebuilt.len()
         );
+        if repo.tmp_pack_bytes > 0 {
+            println!(
+                "  removed {} bytes of partial packs left by interrupted fetches",
+                repo.tmp_pack_bytes
+            );
+        }
         if let (true, Some(ratio)) = (repo.full_repack_suggested, repo.incremental_ratio) {
             println!(
                 "  incremental packs are {:.0}% of the base pack: consider a full repack of the Store while no task is active, then bitgit gc to rebuild templates",
@@ -670,5 +719,21 @@ fn print_human(r: &Report) {
     }
     if r.repos.is_empty() && r.removed.is_empty() && r.skipped.is_empty() {
         println!("nothing to do");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_staging;
+
+    #[test]
+    fn only_a_repos_own_tmp_is_staging() {
+        let repos = ["api".to_owned(), "x".to_owned(), "x.tmp".to_owned()];
+        assert!(is_staging("api.tmp", &repos));
+        assert!(!is_staging("scratch.tmp", &repos));
+        assert!(!is_staging("api", &repos));
+        // `x.tmp` is a clone even though `x` is a repo too.
+        assert!(!is_staging("x.tmp", &repos));
+        assert!(is_staging("x.tmp.tmp", &repos));
     }
 }

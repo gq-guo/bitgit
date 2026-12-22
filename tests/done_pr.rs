@@ -20,15 +20,21 @@ const BIN: &str = env!("CARGO_BIN_EXE_bitgit");
 /// pull/1, `exists` fails create and lists pull/7, `two` fails create and
 /// lists pull/3 and pull/4, `fail` fails with a token-bearing URL on
 /// stderr, `listfail` fails `pr list` (and `pr create`), `slow` is `ok`
-/// after 2 seconds. `meet` is `ok` once both api's and web's `pr create`
+/// after 2 seconds, `late` is `ok` after writing `late.txt` in the clone,
+/// `merged` is `ok` with a merged pull/5 in `pr list --state all`. `meet` is `ok` once both api's and web's `pr create`
 /// have started (each leaves `$FAKE_GH_LOG.meet.<name>` and waits for the
 /// other, failing after 30 s), so it passes only if they run at once;
-/// `meetlast` sleeps 1 s more after that.
+/// `meetlast` sleeps 1 s more after that. `auth status --hostname <h>`
+/// succeeds for the hosts in `$FAKE_GH_HOSTS`.
 const FAKE_GH: &str = r#"#!/bin/sh
 # One write per line: PR calls run at once.
 line=$(printf 'gh'; for a in "$@"; do printf '\t%s' "$a"; done)
 printf '%s\n' "$line" >> "$FAKE_GH_LOG"
 if [ "$1" = "--version" ]; then echo "gh version 0.0.0 (fake)"; exit 0; fi
+if [ "$1 $2 $3" = "auth status --hostname" ]; then
+  for h in $FAKE_GH_HOSTS; do [ "$4" = "$h" ] && exit 0; done
+  echo "You are not logged into any accounts on $4" >&2; exit 1
+fi
 repo=""; prev=""
 for a in "$@"; do [ "$prev" = "--repo" ] && repo="$a"; prev="$a"; done
 mode=ok
@@ -43,13 +49,15 @@ case "$1 $2:$mode" in
     [ "$mode" = meetlast ] && sleep 1
     echo "https://github.com/$repo/pull/2"; exit 0;;
   "pr create:slow") sleep 2; echo "https://github.com/$repo/pull/2"; exit 0;;
-  "pr create:ok") echo "Creating pull request"; echo "https://github.com/$repo/pull/1"; exit 0;;
+  "pr create:late") echo late > late.txt; echo "https://github.com/$repo/pull/1"; exit 0;;
+  "pr create:ok"|"pr create:merged") echo "Creating pull request"; echo "https://github.com/$repo/pull/1"; exit 0;;
   "pr create:exists") printf 'a pull request for branch "x" into branch "main" already exists:\nhttps://github.com/%s/pull/7\n' "$repo" >&2; exit 1;;
   "pr list:exists") echo "[{\"url\":\"https://github.com/$repo/pull/7\"}]"; exit 0;;
   "pr create:two") echo "a pull request already exists" >&2; exit 1;;
   "pr list:two") echo "[{\"url\":\"https://github.com/$repo/pull/3\"},{\"url\":\"https://github.com/$repo/pull/4\"}]"; exit 0;;
   "pr "*":listfail") echo "HTTP 502 from https://example-user:not-a-real-token@api.example.com/graphql" >&2; exit 1;;
   "pr create:fail") echo "HTTP 422 from https://example-user:not-a-real-token@api.example.com/graphql" >&2; exit 1;;
+  "pr list:merged") case "$*" in *"--state all"*) echo "[{\"url\":\"https://github.com/$repo/pull/5\",\"state\":\"MERGED\"}]";; *) echo "[]";; esac; exit 0;;
   "pr list:"*) echo "[]"; exit 0;;
 esac
 echo "fake gh: unexpected $*" >&2; exit 2
@@ -65,6 +73,10 @@ struct Env {
     bin: PathBuf,
     log: PathBuf,
     modes: String,
+    /// Where the repos' URLs point (`https://<host>/acme/<name>.git`).
+    host: String,
+    /// Hosts the fake gh is logged in to, besides github.com.
+    hosts: String,
 }
 
 impl Env {
@@ -106,6 +118,8 @@ impl Env {
             log: dir.path().join("gh.log"),
             bin,
             modes: String::new(),
+            host: "github.com".to_owned(),
+            hosts: String::new(),
             api,
             web,
             dir,
@@ -120,6 +134,7 @@ impl Env {
             .env("PATH", &self.bin)
             .env("FAKE_GH_LOG", &self.log)
             .env("FAKE_GH_MODES", &self.modes)
+            .env("FAKE_GH_HOSTS", &self.hosts)
             .env("GIT_CONFIG_COUNT", "2");
         for (i, (name, remote)) in [("api", &self.api), ("web", &self.web)]
             .into_iter()
@@ -131,10 +146,20 @@ impl Env {
             )
             .env(
                 format!("GIT_CONFIG_VALUE_{i}"),
-                format!("https://github.com/acme/{name}.git"),
+                format!("https://{}/acme/{name}.git", self.host),
             );
         }
         c
+    }
+
+    /// [`Env::new`] with GitHub URLs on `host` instead of github.com.
+    fn on_host(host: &str) -> Env {
+        let mut env = Env::new(true, [None, None], true);
+        let toml = env.proj.join(".bitgit.toml");
+        let text = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, text.replace("github.com", host)).unwrap();
+        env.host = host.to_owned();
+        env
     }
 
     fn out(&self, args: &[&str]) -> Output {
@@ -238,6 +263,9 @@ fn pr_pushes_and_opens_one_pr_per_changed_repo() {
         serde_json::from_str(&env.ok(&["done", "--task", "T-1", "--pr", "--json"])).unwrap();
 
     assert_eq!(out["deleted"], true, "{out}");
+    // Success keeps its shape: no `verdicts`, no `error`.
+    let keys: Vec<&String> = out.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["archived", "deleted", "repos", "task"], "{out}");
     assert!(Path::new(out["archived"].as_str().unwrap()).is_file());
     assert!(!env.task_dir("T-1").exists());
     for name in ["api", "web"] {
@@ -519,7 +547,7 @@ fn non_github_push_url_fails_before_anything_is_pushed() {
     assert_eq!(out.status.code(), Some(1));
     let err = stderr(&out);
     assert!(err.contains("repo web"), "{err}");
-    assert!(err.contains("not a github.com repository"), "{err}");
+    assert!(err.contains("not a GitHub repository"), "{err}");
     assert_eq!(remote_branch(&env.web, "agent/T-5"), None, "pushed anyway");
     assert!(env.task_dir("T-5").join("web/.git").is_dir());
     assert_eq!(env.archived(), 0);
@@ -546,16 +574,86 @@ fn unsafe_task_opens_no_pr() {
 }
 
 #[test]
-fn json_needs_pr_and_pr_conflicts_with_discard() {
+fn json_needs_no_pr_and_pr_conflicts_with_discard() {
     let env = Env::new(true, [None, None], true);
     for args in [
-        &["done", "--task", "T", "--json"][..],
         &["done", "--task", "T", "--pr", "--discard"][..],
+        &["done", "--task", "T", "--push", "--discard"][..],
     ] {
         let out = env.out(args);
         assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
     }
+    // No such task: the usual error, and on stdout the task and `error`.
+    let out = env.out(&["done", "--task", "T", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["task"], "T");
+    assert_eq!(json["error"]["hint"], "bitgit status", "{json}");
+    assert!(stderr(&out).starts_with("bitgit: no task T"));
     let _ = &env.dir;
+}
+
+#[test]
+fn json_refusal_lists_every_repo_verdict() {
+    let env = Env::new(true, [None, None], true);
+    env.ok(&["run", "--task", "T-11"]);
+    std::fs::write(env.task_dir("T-11").join("web/dirty.txt"), "x").unwrap();
+
+    let out = env.out(&["done", "T-11", "--json"]);
+
+    assert_eq!(out.status.code(), Some(1));
+    let json: Value = serde_json::from_slice(&out.stdout).expect("stdout is one JSON value");
+    let reason = json["error"]["reason"].as_str().unwrap();
+    assert!(reason.contains("web would lose work"), "{json}");
+    assert!(
+        !json["error"]["hint"].as_str().unwrap().is_empty(),
+        "{json}"
+    );
+    assert!(
+        json["error"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("dirty.txt"),
+        "{json}"
+    );
+    assert_eq!(json["task"], "T-11");
+    assert_eq!(json["deleted"], false);
+    assert_eq!(json["repos"], serde_json::json!([]), "{json}");
+    let v = json["verdicts"].as_array().unwrap();
+    assert_eq!(v.len(), 2, "{json}");
+    assert_eq!(v[0]["name"], "api");
+    assert_eq!(v[0]["safe"], true);
+    assert_eq!(v[0]["detail"], "");
+    assert_eq!(v[0]["pushed"], serde_json::json!([]));
+    assert_eq!(v[1]["name"], "web");
+    assert_eq!(v[1]["safe"], false);
+    assert!(
+        v[1]["detail"].as_str().unwrap().contains("dirty.txt"),
+        "{json}"
+    );
+    assert!(stderr(&out).starts_with("bitgit: task T-11: web would lose work"));
+    assert!(env.task_dir("T-11").exists());
+}
+
+#[test]
+fn json_push_without_pr_reports_the_delete() {
+    let env = Env::new(true, [None, None], true);
+    env.ok(&["run", "--task", "T-12"]);
+    let sha = env.commit("T-12", "api");
+
+    let json: Value = serde_json::from_str(&env.ok(&["done", "T-12", "--push", "--json"])).unwrap();
+
+    let keys: Vec<&String> = json.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["archived", "deleted", "repos", "task"], "{json}");
+    assert_eq!(json["deleted"], true);
+    assert!(json["archived"].is_string(), "{json}");
+    assert_eq!(json["repos"], serde_json::json!([]));
+    assert_eq!(
+        remote_branch(&env.api, "agent/T-12").as_deref(),
+        Some(sha.as_str())
+    );
+    assert!(!env.task_dir("T-12").exists());
+    assert!(env.gh_calls().is_empty());
 }
 
 #[test]
@@ -859,12 +957,15 @@ fn continued_branch_without_an_open_pr_creates_one() {
     let api = repo(&json, "api");
     assert_eq!(api["pr_state"], "created", "{json}");
     assert!(api.get("pr_urls").is_none(), "{json}");
+    assert!(api.get("previous_pr_state").is_none(), "{json}");
     let calls = env.gh_calls();
-    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(calls.len(), 4, "{calls:?}");
     assert_eq!(calls[1], api_list("feat/x"));
+    // Was its last PR merged or closed? The fake has none: no warning.
+    assert_eq!(calls[2][6..8], ["--state", "all"]);
     // The task's base is the default branch now: gh's default, no --base.
     assert_eq!(
-        calls[2],
+        calls[3],
         strings(&[
             "pr", "create", "--repo", "acme/api", "--head", "feat/x", "--fill"
         ])
@@ -916,6 +1017,17 @@ fn continued_branch_whose_pr_lookup_fails_creates_none_and_keeps_the_task() {
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     let json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["deleted"], false);
+    assert!(
+        json["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("could not open a pull request"),
+        "{json}"
+    );
+    assert!(
+        !json["error"]["hint"].as_str().unwrap().is_empty(),
+        "{json}"
+    );
     let api = repo(&json, "api");
     assert_eq!(api["pr_state"], "failed", "{json}");
     assert!(
@@ -965,4 +1077,335 @@ fn plain_task_gh_calls_are_unchanged() {
         expect.truncate(want);
         assert_eq!(env.gh_calls(), expect, "{mode}");
     }
+}
+
+#[test]
+fn rejected_push_keeps_its_hint_and_names_what_was_pushed() {
+    let env = Env::new(false, [None, None], false);
+    env.ok(&["run", "--task", "T-8"]);
+    let api_sha = env.commit("T-8", "api");
+    env.commit("T-8", "web");
+    let hook = env.web.path().join("hooks/pre-receive");
+    std::fs::write(&hook, "#!/bin/sh\necho 'no pushes today' >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = env.out(&["done", "--task", "T-8", "--push"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let hint = err.lines().find(|l| l.starts_with("hint: ")).unwrap();
+    assert!(
+        hint.contains("push origin agent/T-8, then bitgit done T-8 --push"),
+        "{err}"
+    );
+    assert!(!hint.contains("--discard"), "{err}");
+    assert!(err.contains("no pushes today"), "{err}");
+    assert!(
+        err.contains("already pushed by this run:\n  api: agent/T-8"),
+        "{err}"
+    );
+    assert_eq!(remote_branch(&env.api, "agent/T-8"), Some(api_sha));
+    assert!(env.task_dir("T-8").join("web").exists());
+}
+
+#[test]
+fn unreachable_origin_says_check_the_remote_not_rename() {
+    let env = Env::new(false, [None, None], false);
+    env.ok(&["run", "--task", "T-7", "--repo", "api"]);
+    env.commit("T-7", "api");
+    let clone = env.task_dir("T-7").join("api");
+    let missing = env.dir.path().join("missing.git");
+    git(
+        &clone,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            missing.to_str().unwrap(),
+        ],
+    );
+
+    let out = env.out(&["done", "--task", "T-7", "--push"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let hint = err.lines().find(|l| l.starts_with("hint: ")).unwrap();
+    assert!(
+        hint.contains("push --dry-run origin agent/T-7, then bitgit done T-7 --push"),
+        "{err}"
+    );
+    assert!(!err.contains("branch -m"), "{err}");
+    // git's own message, not only the URL.
+    assert!(err.contains("missing.git' does not appear"), "{err}");
+    assert!(clone.exists());
+}
+
+#[test]
+fn pr_skipped_for_the_current_branch_stops_before_pushing_another() {
+    let env = Env::new(true, [None, None], true);
+    env.ok(&["run", "T-6", "--repo", "api"]);
+    env.commit("T-6", "api");
+    let clone = env.task_dir("T-6").join("api");
+    git(&clone, &["switch", "--quiet", "--detach"]);
+
+    let out = env.out(&["done", "T-6", "--pr"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("agent/T-6 has commits but its pull request would be skipped (detached HEAD)"),
+        "{err}"
+    );
+    let hint = err.lines().find(|l| l.starts_with("hint: ")).unwrap();
+    assert!(
+        hint.contains("switch agent/T-6, then bitgit done T-6 --pr"),
+        "{err}"
+    );
+    assert_eq!(remote_branch(&env.api, "agent/T-6"), None);
+    assert!(creates(&env.gh_calls()).is_empty());
+    assert!(clone.exists());
+}
+
+#[test]
+fn pr_skip_reason_names_the_protected_current_branch() {
+    let env = Env::new(true, [None, None], true);
+    env.ok(&["run", "--task", "T-4"]);
+    env.commit("T-4", "api");
+    git(
+        &env.task_dir("T-4").join("web"),
+        &["switch", "--quiet", "main"],
+    );
+
+    let out: Value =
+        serde_json::from_str(&env.ok(&["done", "--task", "T-4", "--pr", "--json"])).unwrap();
+    let web = repo(&out, "web");
+    assert_eq!(web["pr_state"], "skipped", "{out}");
+    assert_eq!(
+        web["skip_reason"], "current branch is the protected main",
+        "{out}"
+    );
+    assert!(repo(&out, "api").get("skip_reason").is_none(), "{out}");
+    assert_eq!(out["deleted"], true, "{out}");
+}
+
+#[test]
+fn hint_quotes_a_branch_name_the_shell_would_run() {
+    let env = Env::new(false, [None, None], false);
+    env.ok(&["run", "T-9", "--repo", "api"]);
+    let clone = env.task_dir("T-9").join("api");
+    let branch = "x$(id)";
+    git(&clone, &["switch", "--quiet", "-c", branch]);
+    env.commit("T-9", "api");
+    let hook = env.api.path().join("hooks/pre-receive");
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = env.out(&["done", "T-9", "--push"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let hint = err.lines().find(|l| l.starts_with("hint: ")).unwrap();
+    assert!(
+        hint.contains("push origin 'x$(id)', then bitgit done T-9 --push"),
+        "{err}"
+    );
+    assert!(clone.exists());
+}
+
+#[test]
+fn push_that_hangs_is_stopped_and_deletes_nothing() {
+    let env = Env::new(false, [None, None], false);
+    env.ok(&["run", "T-9", "--repo", "api"]);
+    env.commit("T-9", "api");
+    let hook = env.api.path().join("hooks/pre-receive");
+    std::fs::write(&hook, "#!/bin/sh\nsleep 30\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        env.home.join("config.toml"),
+        "[freshness]\nrefresh_timeout = \"1s\"\n",
+    )
+    .unwrap();
+
+    let start = std::time::Instant::now();
+    let out = env.out(&["done", "T-9", "--push"]);
+    let err = stderr(&out);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(20),
+        "{err}"
+    );
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("cannot verify: push of agent/T-9"), "{err}");
+    assert!(err.contains("killed after 1s"), "{err}");
+    let hint = err.lines().find(|l| l.starts_with("hint: ")).unwrap();
+    assert!(
+        hint.contains("push origin agent/T-9, then bitgit done T-9 --push"),
+        "{err}"
+    );
+    assert!(env.task_dir("T-9").join("api/work.txt").exists());
+    assert_eq!(env.archived(), 0);
+}
+
+#[test]
+fn work_saved_while_prs_open_stops_the_delete() {
+    let mut env = Env::new(true, [None, None], true);
+    env.modes = "acme/api=late".to_owned();
+    env.ok(&["run", "T-1"]);
+    env.commit("T-1", "api");
+    env.commit("T-1", "web");
+
+    let out = env.out(&["done", "T-1", "--pr", "--json"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("task T-1: api changed while the pull requests were opened; nothing deleted"),
+        "{err}"
+    );
+    assert!(err.contains("?? late.txt"), "{err}");
+    assert!(
+        err.contains("pull requests stay open:\n  api: https://github.com/acme/api/pull/1\n  web: https://github.com/acme/web/pull/1"),
+        "{err}"
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["deleted"], false, "{json}");
+    assert_eq!(repo(&json, "api")["pr_state"], "created", "{json}");
+    assert!(env.task_dir("T-1").join("api/late.txt").exists());
+    assert_eq!(env.archived(), 0);
+}
+
+#[test]
+fn clone_without_its_own_git_gets_a_hint_that_helps() {
+    let env = Env::new(false, [None, None], false);
+    env.ok(&["run", "T-2", "--repo", "api"]);
+    let clone = env.task_dir("T-2").join("api");
+    std::fs::remove_dir_all(clone.join(".git")).unwrap();
+    // git would otherwise judge the enclosing repository.
+    git(&env.proj, &["init", "--quiet"]);
+
+    let out = env.out(&["done", "T-2"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains(&format!(
+            "cannot verify: not a git repository of its own: {}",
+            clone.display()
+        )),
+        "{err}"
+    );
+    let hint = err.lines().find(|l| l.starts_with("hint: ")).unwrap();
+    assert_eq!(
+        hint,
+        format!(
+            "hint: inspect '{}', move anything worth keeping out of it, then bitgit done T-2 --discard",
+            clone.display()
+        ),
+        "{err}"
+    );
+    assert!(clone.exists());
+}
+
+#[test]
+fn planning_reports_the_first_repo_in_manifest_order() {
+    // Planned side by side: the error is still api's, whichever finishes first.
+    for _ in 0..3 {
+        let env = Env::new(false, [None, None], true);
+        env.ok(&["run", "T-5"]);
+        env.commit("T-5", "api");
+        env.commit("T-5", "web");
+        let out = env.out(&["done", "T-5", "--pr"]);
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.starts_with("bitgit: repo api: push URL"), "{err}");
+        assert!(creates(&env.gh_calls()).is_empty());
+    }
+}
+
+#[test]
+fn continued_branch_whose_pr_is_merged_opens_a_new_one_and_says_so() {
+    let mut env = Env::new(true, [None, None], true);
+    continued_testing_pr(&mut env);
+    env.modes = "acme/api=merged".to_owned();
+
+    let out = env.out(&["done", "t-b", "--pr", "--json"]);
+    let err = stderr(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains(
+            "feat/x's pull request https://github.com/acme/api/pull/5 is merged; opening a new one"
+        ),
+        "{err}"
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let api = repo(&json, "api");
+    assert_eq!(api["pr_state"], "created", "{json}");
+    assert_eq!(api["previous_pr_state"], "merged", "{json}");
+    let calls = env.gh_calls();
+    assert_eq!(calls[1], api_list("feat/x"));
+    assert_eq!(
+        calls[2],
+        strings(&[
+            "pr",
+            "list",
+            "--repo",
+            "acme/api",
+            "--head",
+            "feat/x",
+            "--state",
+            "all",
+            "--json",
+            "url,state"
+        ])
+    );
+    assert_eq!(creates(&calls).len(), 1, "{calls:?}");
+}
+
+#[test]
+fn pr_on_an_enterprise_host_gh_is_logged_in_to() {
+    let mut env = Env::on_host("ghe.example.com");
+    env.hosts = "ghe.example.com".to_owned();
+    env.ok(&["run", "T-1"]);
+    let sha = env.commit("T-1", "api");
+    env.commit("T-1", "web");
+
+    let json: Value = serde_json::from_str(&env.ok(&["done", "T-1", "--pr", "--json"])).unwrap();
+    assert_eq!(json["deleted"], true, "{json}");
+    for name in ["api", "web"] {
+        assert_eq!(repo(&json, name)["pr_state"], "created", "{json}");
+    }
+    assert_eq!(remote_branch(&env.api, "agent/T-1"), Some(sha));
+    let calls = env.gh_calls();
+    let auth = strings(&["auth", "status", "--hostname", "ghe.example.com"]);
+    assert_eq!(
+        calls.iter().filter(|c| **c == auth).count(),
+        1,
+        "once per host: {calls:?}"
+    );
+    let mut repos: Vec<&str> = creates(&calls).iter().map(|c| c[3].as_str()).collect();
+    repos.sort();
+    assert_eq!(
+        repos,
+        ["ghe.example.com/acme/api", "ghe.example.com/acme/web"],
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn pr_on_an_enterprise_host_gh_does_not_know_pushes_nothing() {
+    let env = Env::on_host("ghe.example.com");
+    env.ok(&["run", "T-1", "--repo", "api"]);
+    env.commit("T-1", "api");
+
+    let out = env.out(&["done", "T-1", "--pr"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("is on ghe.example.com, which gh is not logged in to"),
+        "{err}"
+    );
+    let hint = err.lines().find(|l| l.starts_with("hint: ")).unwrap();
+    assert!(
+        hint.starts_with(
+            "hint: gh auth login --hostname ghe.example.com, then bitgit done T-1 --pr"
+        ),
+        "{err}"
+    );
+    assert_eq!(remote_branch(&env.api, "agent/T-1"), None, "pushed anyway");
+    assert!(env.task_dir("T-1").join("api/work.txt").exists());
+    assert!(creates(&env.gh_calls()).is_empty());
 }

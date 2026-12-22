@@ -44,6 +44,9 @@ pub struct Error {
     /// A full disk caused it: set by the conversion from the source error,
     /// and kept when a caller changes the hint.
     pub disk_full: bool,
+    /// With `--json`: what the command got done before failing, printed on
+    /// stdout with this error added as `error`.
+    pub partial: Option<serde_json::Value>,
 }
 
 impl Error {
@@ -55,6 +58,7 @@ impl Error {
             detail: None,
             code: 1,
             disk_full: false,
+            partial: None,
         }
     }
 
@@ -72,6 +76,35 @@ impl Error {
     pub fn with_code(mut self, code: i32) -> Self {
         self.code = code;
         self
+    }
+
+    /// Attaches the partial `--json` result (a serializable object).
+    pub fn with_partial(mut self, partial: impl serde::Serialize) -> Self {
+        self.partial = serde_json::to_value(partial).ok();
+        self
+    }
+
+    /// `{"reason", "hint", "detail"?}`, redacted and one-line like [`Error::report`].
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut v = serde_json::json!({
+            "reason": redact(&one_line(&self.reason)),
+            "hint": redact(&one_line(&self.hint)),
+        });
+        if let Some(d) = &self.detail {
+            v["detail"] = redact(d.trim_end()).into();
+        }
+        v
+    }
+
+    /// The `--json` failure object: the attached partial result, else
+    /// `base`, with `error` added.
+    pub fn json_object(&self, base: serde_json::Value) -> serde_json::Value {
+        let mut out = match self.partial.clone() {
+            Some(serde_json::Value::Object(o)) => o,
+            _ => base.as_object().cloned().unwrap_or_default(),
+        };
+        out.insert("error".into(), self.to_json());
+        serde_json::Value::Object(out)
     }
 
     /// Writes the error in that format. Reason and hint are each forced
@@ -166,6 +199,28 @@ mod tests {
         let out = render(&e);
         assert!(!out.contains("SECRET"), "{out}");
         assert!(out.contains("https://***@h/x"), "{out}");
+        let j = e.to_json().to_string();
+        assert!(
+            !j.contains("SECRET") && j.contains("https://***@h/x"),
+            "{j}"
+        );
+    }
+
+    #[test]
+    fn json_object_adds_error_to_the_partial_or_the_base() {
+        let base = serde_json::json!({"task": "T"});
+        let e = Error::new("boom\nx", "bitgit doctor");
+        assert_eq!(
+            e.json_object(base.clone()),
+            serde_json::json!({"task": "T", "error": {"reason": "boom; x", "hint": "bitgit doctor"}})
+        );
+        let e = e
+            .with_detail("d\n")
+            .with_partial(serde_json::json!({"repos": []}));
+        assert_eq!(
+            e.json_object(base),
+            serde_json::json!({"repos": [], "error": {"reason": "boom; x", "hint": "bitgit doctor", "detail": "d"}})
+        );
     }
 
     #[test]

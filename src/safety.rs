@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Serialize;
 
@@ -39,12 +40,24 @@ pub struct Report {
     /// Linked worktrees (other than the clone itself); their uncommitted
     /// changes are not inspected and would be orphaned.
     pub worktrees: Vec<PathBuf>,
-    /// Remotes (redacted URLs) that could not be asked whether they have
-    /// a branch of `unpushed`; those commits stay unpushed.
-    pub unreachable: Vec<String>,
+    /// Remotes that could not be asked whether they have a branch of
+    /// `unpushed`; those commits stay unpushed.
+    pub unreachable: Vec<Unreachable>,
     /// Which of the branches asked about exist on `origin`'s pushurl, and
     /// at which sha; `None` when it was not asked or did not answer.
     pub on_origin: Option<BTreeMap<String, String>>,
+    /// Checked-out submodules that would lose work (each checked like a
+    /// clone, commits judged by its remote-tracking refs only). Never pushed.
+    pub submodules: Vec<Report>,
+}
+
+/// A remote `git ls-remote` could not ask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Unreachable {
+    /// Redacted.
+    pub url: String,
+    /// git's stderr (redacted): the ssh or auth message to act on.
+    pub error: String,
 }
 
 /// A branch `done --push` will not push.
@@ -64,6 +77,8 @@ pub enum Fix {
     Pull,
     /// A fast-forward of the origin branch it tracks: push it by hand.
     PushByHand,
+    /// Origin did not answer (network, auth): check it, then retry.
+    CheckRemote,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -125,9 +140,15 @@ pub enum SafetyError {
     Io(#[from] std::io::Error),
     #[error("git {0} (what is in it is unknown)")]
     Unreadable(String),
+    #[error("not a git repository of its own: {}", .0.display())]
+    NotOwnRepo(PathBuf),
 }
 
 type Result<T> = std::result::Result<T, SafetyError>;
+
+/// How long one `git ls-remote` may take: it answers in seconds, and one
+/// stuck on a dead (shared ssh) connection would hold the task lock.
+pub const ASK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How the work tree's contents are compared with the index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,34 +183,71 @@ pub fn check(clone: &Path) -> Result<Report> {
 /// [`check`], comparing file contents as `hashing` says. The verdict and
 /// every list are the same whichever way they are compared.
 pub fn check_with(clone: &Path, hashing: Hashing) -> Result<Report> {
-    let git_dir = PathBuf::from(git(clone, ["rev-parse", "--absolute-git-dir"])?);
+    // Without a .git of its own, git would judge (and push) an enclosing repository.
+    let out = git(
+        clone,
+        ["rev-parse", "--absolute-git-dir", "--show-toplevel"],
+    )?;
+    let (git_dir, top) = out.split_once('\n').unwrap_or((&out, ""));
+    let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    if top.is_empty() || !same(Path::new(top), clone) {
+        return Err(SafetyError::NotOwnRepo(clone.to_owned()));
+    }
+    let git_dir = PathBuf::from(git_dir);
+    // `<tag> <mode> <sha> <stage>\t<path>`, tag as `ls-files -v`.
+    let ls = git(clone, ["ls-files", "-v", "-s", "-z"])?;
+    let entries = index_entries(&ls);
     let (unpushed, remote) = unpushed(clone)?;
     let mut report = Report {
         path: clone.to_owned(),
         safe: false,
-        uncommitted: uncommitted(clone, &git_dir, hashing)?,
+        uncommitted: uncommitted(clone, &git_dir, &entries, hashing)?,
         unpushed,
         stashes: stashes(clone)?,
         in_progress: in_progress(&git_dir),
         worktrees: worktrees(clone)?,
         unreachable: remote.unreachable,
         on_origin: remote.on_origin,
+        submodules: submodules(clone, &entries, hashing)?,
     };
     report.safe = report.uncommitted.is_empty()
         && report.unpushed.is_empty()
         && report.stashes.is_empty()
         && report.in_progress.is_empty()
-        && report.worktrees.is_empty();
+        && report.worktrees.is_empty()
+        && report.submodules.is_empty();
     Ok(report)
+}
+
+/// [`check_with`] of every submodule checked out in `clone` (a gitlink of
+/// the index whose path has a `.git`); the unsafe ones.
+fn submodules(clone: &Path, entries: &[(u8, &str, &str)], hashing: Hashing) -> Result<Vec<Report>> {
+    let paths: BTreeSet<&str> = entries
+        .iter()
+        .filter(|(_, meta, path)| {
+            meta.starts_with("160000 ") && clone.join(path).join(".git").exists()
+        })
+        .map(|&(_, _, path)| path)
+        .collect();
+    let mut out = Vec::new();
+    for path in paths {
+        let r = check_with(&clone.join(path), hashing)?;
+        if !r.safe {
+            out.push(r);
+        }
+    }
+    Ok(out)
 }
 
 /// Pushes `refs/heads/<branch>` to the same branch on `origin`'s pushurl
 /// (never forced) and lets git update `refs/remotes/origin/<branch>`.
-pub fn push(clone: &Path, branch: &str) -> Result<()> {
+/// Killed after `limit`: then an error, like any failed push.
+pub fn push(clone: &Path, branch: &str, limit: Duration) -> Result<()> {
     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
     match Git::new(clone)
         .env("GIT_TERMINAL_PROMPT", "0")
         .own_ssh()
+        .timeout(limit)
         .args(["push", "--porcelain", "origin", &refspec])
         .run()
     {
@@ -241,7 +299,10 @@ impl Report {
                 Some(("it is this repo's default or base branch", Fix::Rename))
             } else {
                 match self.on_origin.as_ref().map(|on| on.get(b)) {
-                    None => Some(("origin could not be asked whether it has it", Fix::Rename)),
+                    None => Some((
+                        "origin could not be asked whether it has it",
+                        Fix::CheckRemote,
+                    )),
                     Some(None) => None,
                     Some(Some(_)) if pushed_from_here(&self.path, b) => None,
                     Some(Some(sha)) => {
@@ -280,6 +341,7 @@ impl Report {
             && self.stashes.is_empty()
             && self.in_progress.is_empty()
             && self.worktrees.is_empty()
+            && self.submodules.is_empty()
     }
 
     /// What deleting this clone would lose, for `done --discard` to print
@@ -309,12 +371,15 @@ impl Report {
                 }
             }
         }
-        for url in self
+        for u in self
             .unreachable
             .iter()
             .filter(|_| !self.unpushed.is_empty())
         {
-            let _ = writeln!(s, "  could not ask {url} whether it has them");
+            let _ = writeln!(s, "  could not ask {} whether it has them", u.url);
+            for l in u.error.lines().filter(|l| !l.trim().is_empty()) {
+                let _ = writeln!(s, "    {}", l.trim_end());
+            }
         }
         if !self.uncommitted.is_empty() {
             let _ = writeln!(s, "  uncommitted files ({}):", self.uncommitted.len());
@@ -336,6 +401,17 @@ impl Report {
             let _ = writeln!(s, "  linked worktrees (contents not inspected):");
             for w in &self.worktrees {
                 let _ = writeln!(s, "    {}", w.display());
+            }
+        }
+        for sub in &self.submodules {
+            let rel = sub.path.strip_prefix(&self.path).unwrap_or(&sub.path);
+            let _ = writeln!(
+                s,
+                "  submodule {} has work only here (never pushed by bitgit):",
+                rel.display()
+            );
+            for l in sub.loss_summary().lines().skip(1) {
+                let _ = writeln!(s, "  {l}");
             }
         }
         if s.lines().count() == 1 {
@@ -374,7 +450,12 @@ fn resolve(clone: &Path, refname: &str) -> Result<Option<String>> {
     }
 }
 
-fn uncommitted(clone: &Path, git_dir: &Path, hashing: Hashing) -> Result<Vec<FileChange>> {
+fn uncommitted(
+    clone: &Path,
+    git_dir: &Path,
+    entries: &[(u8, &str, &str)],
+    hashing: Hashing,
+) -> Result<Vec<FileChange>> {
     // Never trust index stat data here: task clones run with
     // core.checkStat=minimal, and even strict stat checks miss a same-size
     // rewrite that keeps the mtime (cp -p, rsync -t) within the second of the
@@ -382,12 +463,9 @@ fn uncommitted(clone: &Path, git_dir: &Path, hashing: Hashing) -> Result<Vec<Fil
     // on a throwaway copy of the index dated 1s after the epoch: every entry
     // is then "racily clean" and git compares file contents. Slower on large
     // trees (it hashes every file), but this check must never miss work.
-    // `<tag> <mode> <sha> <stage>\t<path>`, tag as `ls-files -v`.
-    let ls = git(clone, ["ls-files", "-v", "-s", "-z"])?;
-    let entries = index_entries(&ls);
     let scratch = tempfile::tempdir()?;
     let parts = match entries.len() >= hashing.min_files {
-        true => parts(clone, git_dir, &entries, hashing.jobs)?,
+        true => parts(clone, git_dir, entries, hashing.jobs)?,
         false => None,
     };
     let mut files = match parts {
@@ -396,7 +474,7 @@ fn uncommitted(clone: &Path, git_dir: &Path, hashing: Hashing) -> Result<Vec<Fil
     };
     // `git status` skips entries flagged assume-unchanged / skip-worktree,
     // so edits to them are invisible above. Flag them without proving a diff.
-    for &(tag, _, path) in &entries {
+    for &(tag, _, path) in entries {
         let status = if tag.is_ascii_lowercase() {
             "assume-unchanged"
         } else if tag == b'S' && !missing(&clone.join(path)) {
@@ -446,6 +524,8 @@ fn status(
             "--porcelain=v1",
             "-z",
             "--untracked-files=all",
+            // `ignore = dirty|all` in .gitmodules or config would hide a dirty submodule.
+            "--ignore-submodules=none",
         ])
         .args(pathspec.iter().map(|p| format!(":(literal){p}")))
         .run()?;
@@ -643,7 +723,7 @@ fn unpushed(clone: &Path) -> Result<(Vec<UnpushedRef>, RemoteView)> {
         .collect();
     let mut remote = RemoteView::default();
     if !branches.is_empty() {
-        remote = on_remote(clone, &branches)?;
+        remote = on_remote(clone, &branches, ASK_TIMEOUT)?;
         if !remote.known.is_empty() {
             by_ref = log_unpushed(clone, &walk, &remote.known)?;
         }
@@ -771,13 +851,13 @@ fn log_unpushed(
 struct RemoteView {
     /// Remote shas that exist locally.
     known: Vec<String>,
-    /// Redacted URLs that did not answer.
-    unreachable: Vec<String>,
+    /// Remotes that did not answer.
+    unreachable: Vec<Unreachable>,
     /// Branches (of those asked) that origin's pushurl has, with their sha.
     on_origin: Option<BTreeMap<String, String>>,
 }
 
-fn on_remote(clone: &Path, branches: &[&str]) -> Result<RemoteView> {
+fn on_remote(clone: &Path, branches: &[&str], limit: Duration) -> Result<RemoteView> {
     let get = |args: &[&str]| Git::new(clone).args(args).read().ok();
     let store = get(&["remote", "get-url", "origin"]);
     let push_url = get(&["remote", "get-url", "--push", "origin"]);
@@ -808,15 +888,26 @@ fn on_remote(clone: &Path, branches: &[&str]) -> Result<RemoteView> {
     let name = clone.file_name().unwrap_or_default().to_string_lossy();
     for (url, wanted) in &asks {
         let step = crate::progress::step("checking", format!("{name}: {url}"));
-        let Ok(out) = Git::new(clone)
+        let out = match Git::new(clone)
             .env("GIT_TERMINAL_PROMPT", "0")
             .own_ssh()
+            .timeout(limit)
             .args(["ls-remote", "--", url])
             .args(wanted)
             .read()
-        else {
-            view.unreachable.push(redact(url));
-            continue;
+        {
+            Ok(out) => out,
+            Err(e) => {
+                let error = match e.stderr().trim() {
+                    "" => e.to_string(),
+                    s => s.to_owned(),
+                };
+                view.unreachable.push(Unreachable {
+                    url: redact(url),
+                    error: redact(&error),
+                });
+                continue;
+            }
         };
         step.done(true);
         let is_origin = Some(url) == push_url.as_ref();
@@ -978,7 +1069,38 @@ mod tests {
             worktrees: vec![],
             unreachable: vec![],
             on_origin: None,
+            submodules: vec![],
         };
         assert_eq!(r.loss_summary(), "/c:\n  nothing would be lost\n");
+    }
+
+    #[test]
+    fn remote_that_hangs_is_unreachable_after_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = dir.path();
+        for args in [
+            &["init", "--quiet"][..],
+            &["config", "protocol.ext.allow", "always"],
+            &["remote", "add", "origin", "/nonexistent"],
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                "ext::sh -c sleep% 30",
+            ],
+        ] {
+            Git::new(c).args(args).run().unwrap();
+        }
+        let start = std::time::Instant::now();
+        let view = on_remote(c, &["b"], Duration::from_millis(300)).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(view.unreachable.len(), 1);
+        assert!(
+            view.unreachable[0].error.contains("killed after"),
+            "{:?}",
+            view.unreachable
+        );
+        assert_eq!(view.on_origin, None, "unanswered: nothing may be pushed");
     }
 }

@@ -193,7 +193,8 @@ pub fn now() -> i64 {
 /// release tags). Gives up after 30 seconds.
 pub fn query(url: &str) -> Result<Option<Version>, String> {
     check_url(url)?;
-    let mut child = Command::new("git")
+    let mut child = crate::gitx::Git::without_dir()
+        .into_command()
         .args(["ls-remote", "--tags", "--refs", url])
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())

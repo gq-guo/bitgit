@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use super::common;
-use crate::error::{Error, HintExt, Result};
+use crate::error::{HintExt, Result};
 use crate::fsprobe;
 use crate::store::{DEFAULT_LOCK_TIMEOUT, Origin, Refresh, RefreshOpts, Store};
 use crate::template::{Ensured, Template};
@@ -16,6 +16,29 @@ use crate::template::{Ensured, Template};
 pub struct Args {
     /// Project root (default: nearest .bitgit.toml above the current directory)
     pub project: Option<PathBuf>,
+    /// Print the result as JSON on stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// The `--json` output.
+#[derive(Debug, serde::Serialize)]
+struct Output {
+    repos: Vec<RepoOutput>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct RepoOutput {
+    name: String,
+    ok: bool,
+    /// What happened to the Store, e.g. "store fetched".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    store: Option<&'static str>,
+    /// What happened to the template, e.g. "template up to date".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    template: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<serde_json::Value>,
 }
 
 pub fn run(args: Args) -> Result<()> {
@@ -42,48 +65,49 @@ pub fn run(args: Args) -> Result<()> {
             Err(_) => groups.push(vec![i]),
         }
     }
-    let sync_one = |spec: &crate::config::RepoSpec, first: bool| -> Result<String> {
-        let id = spec
-            .repo_id(&config)
-            .hint("fix the repo url in .bitgit.toml")?;
-        let store = Store::new(&paths, &id);
-        let store_note = if !first {
-            "store already synced"
-        } else if store.ensure(
-            &Origin {
-                url: &spec.url,
-                branches: config.fetch_patterns(&id).unwrap_or(&[]),
-                seed: seeds.get(&id).map(PathBuf::as_path),
-                fetch_timeout: Some(config.fetch_timeout),
-            },
-            DEFAULT_LOCK_TIMEOUT,
-        )? {
-            "store created"
-        } else {
-            match store.refresh(&RefreshOpts {
-                ttl: config.freshness_ttl,
-                force: true,
-                lock_timeout: DEFAULT_LOCK_TIMEOUT,
-                fetch_timeout: config.refresh_timeout,
-            })? {
-                Refresh::Joined => "store fetched by another process",
-                _ => "store fetched",
-            }
+    let sync_one =
+        |spec: &crate::config::RepoSpec, first: bool| -> Result<(&'static str, &'static str)> {
+            let id = spec
+                .repo_id(&config)
+                .hint("fix the repo url in .bitgit.toml")?;
+            let store = Store::new(&paths, &id);
+            let store_note = if !first {
+                "store already synced"
+            } else if store.ensure(
+                &Origin {
+                    url: &spec.url,
+                    branches: config.fetch_patterns(&id).unwrap_or(&[]),
+                    seed: seeds.get(&id).map(PathBuf::as_path),
+                    fetch_timeout: Some(config.fetch_timeout),
+                },
+                DEFAULT_LOCK_TIMEOUT,
+            )? {
+                "store created"
+            } else {
+                match store.refresh(&RefreshOpts {
+                    ttl: config.freshness_ttl,
+                    force: true,
+                    lock_timeout: DEFAULT_LOCK_TIMEOUT,
+                    fetch_timeout: config.refresh_timeout,
+                })? {
+                    Refresh::Joined => "store fetched by another process",
+                    _ => "store fetched",
+                }
+            };
+            let variant = spec.template_variant();
+            let tpl = Template::new(&paths, &id, variant.as_deref());
+            let tpl_note = if !tpl.exists() {
+                "no template"
+            } else {
+                match tpl.refresh_if_behind(&common::clone_config(spec, &upload_pack))? {
+                    Ensured::Fresh => "template refreshed by another process",
+                    Ensured::Current => "template up to date",
+                    _ => "template refreshed",
+                }
+            };
+            Ok((store_note, tpl_note))
         };
-        let variant = spec.template_variant();
-        let tpl = Template::new(&paths, &id, variant.as_deref());
-        let tpl_note = if !tpl.exists() {
-            "no template"
-        } else {
-            match tpl.refresh_if_behind(&common::clone_config(spec, &upload_pack))? {
-                Ensured::Fresh => "template refreshed by another process",
-                Ensured::Current => "template up to date",
-                _ => "template refreshed",
-            }
-        };
-        Ok(format!("{store_note}, {tpl_note}"))
-    };
-    let mut results: Vec<(usize, Result<String>)> = common::parallel(&groups, |g| {
+    let mut results: Vec<(usize, Result<(&str, &str)>)> = common::parallel(&groups, |g| {
         g.iter()
             .enumerate()
             .map(|(k, &i)| (i, sync_one(&project.repos[i], k == 0)))
@@ -94,23 +118,42 @@ pub fn run(args: Args) -> Result<()> {
     .collect();
     results.sort_by_key(|(i, _)| *i);
     let mut failures = Vec::new();
+    let mut repos = Vec::new();
     for (i, res) in results {
         let spec = &project.repos[i];
-        match res {
-            Ok(note) => println!("{}: {note}", spec.name),
-            Err(e) => failures.push(format!("{}: {}", spec.name, e.reason)),
-        }
+        let (store, template, error) = match res {
+            Ok((store, tpl)) => {
+                if !args.json {
+                    println!("{}: {store}, {tpl}", spec.name);
+                }
+                (Some(store), Some(tpl), None)
+            }
+            Err(e) => {
+                let json = e.to_json();
+                failures.push((spec.name.clone(), e));
+                (None, None, Some(json))
+            }
+        };
+        repos.push(RepoOutput {
+            name: spec.name.clone(),
+            ok: error.is_none(),
+            store,
+            template,
+            error,
+        });
     }
+    let out = Output { repos };
     if failures.is_empty() {
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
         return Ok(());
     }
-    Err(Error::new(
-        format!(
-            "{} of {} repos failed to sync",
-            failures.len(),
-            project.repos.len()
-        ),
+    Err(common::partial_failure(
+        project.repos.len(),
+        failures,
+        "failed to sync",
         "bitgit sync",
     )
-    .with_detail(failures.join("\n")))
+    .with_partial(out))
 }

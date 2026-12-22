@@ -1,0 +1,119 @@
+# Checks every push and pull request: the version quoted in READMEs, docs and
+# Cargo.lock, format, clippy, the whole test suite
+# (heavy tests included) on macOS and Linux, and a build on the MSRV.
+# Releases are built by release.yml, which runs by hand.
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Same toolchain as release.yml (the lint job checks they agree).
+  RUST_TOOLCHAIN: "1.99.0"
+  # Cargo.toml's rust-version.
+  RUST_MSRV: "1.89"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        run: |
+          set -euo pipefail
+          grep -qxF "  RUST_TOOLCHAIN: \"$RUST_TOOLCHAIN\"" .github/workflows/release.yml \
+            || { echo "error: RUST_TOOLCHAIN differs from release.yml" >&2; exit 1; }
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt --no-self-update
+          rustup override set "$RUST_TOOLCHAIN"
+          rustc --version
+      - name: Version in READMEs, docs and Cargo.lock
+        run: scripts/release/check-version.sh
+      - name: cargo fmt --check
+        run: cargo fmt --check
+      - name: cargo clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, ubuntu-22.04]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup override set "$RUST_TOOLCHAIN"
+          rustc --version
+          git --version
+      - name: Test
+        env:
+          # The runner's APFS clones files: a probe saying no is a bug, not a skip.
+          BITGIT_TEST_EXPECT_COW: ${{ startsWith(matrix.runner, 'macos') && '1' || '' }}
+        run: |
+          set -euo pipefail
+          # Tests pass with and without copy-on-write; log which one this is.
+          tmp=${TMPDIR:-/tmp}
+          df -T "$tmp" 2> /dev/null || df "$tmp"
+          # One test thread per core (.cargo/config.toml's local default is 2).
+          RUST_TEST_THREADS=$(getconf _NPROCESSORS_ONLN)
+          export RUST_TEST_THREADS
+          echo "RUST_TEST_THREADS=$RUST_TEST_THREADS"
+          cargo test --locked --no-fail-fast -- --include-ignored
+      # The runner's temp dir is ext4 (full-copy fallback, tested above); this
+      # runs the copy-on-write tests again on a loop-mounted btrfs (reflink).
+      - name: Test copy-on-write on btrfs
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        env:
+          BITGIT_TEST_EXPECT_COW: "1"
+        run: |
+          set -euo pipefail
+          command -v mkfs.btrfs > /dev/null \
+            || { sudo apt-get update -q && sudo apt-get install -y -q btrfs-progs; }
+          img=$RUNNER_TEMP/btrfs.img
+          mnt=$RUNNER_TEMP/btrfs
+          truncate -s 4G "$img"
+          mkfs.btrfs -q "$img"
+          mkdir -p "$mnt"
+          sudo mount -o loop "$img" "$mnt"
+          sudo chown "$(id -u):$(id -g)" "$mnt"
+          df -T "$mnt"
+          # Test repos, BITGIT_HOME and clones all live under tempfile's TMPDIR.
+          export TMPDIR=$mnt
+          RUST_TEST_THREADS=$(getconf _NPROCESSORS_ONLN)
+          export RUST_TEST_THREADS
+          cargo test --locked --no-fail-fast --lib fsprobe
+          cargo test --locked --no-fail-fast --test taskclone --test store --test gc --test doctor --test e2e
+
+  msrv:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        run: |
+          set -euo pipefail
+          grep -qxF "rust-version = \"$RUST_MSRV\"" Cargo.toml \
+            || { echo "error: RUST_MSRV differs from Cargo.toml's rust-version" >&2; exit 1; }
+          rustup toolchain install "$RUST_MSRV" --profile minimal --no-self-update
+          rustup override set "$RUST_MSRV"
+          rustc --version
+      - name: cargo check
+        run: cargo check --locked

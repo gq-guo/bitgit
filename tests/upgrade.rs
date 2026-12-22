@@ -159,15 +159,82 @@ fn notice_is_one_stderr_line_and_json_stdout_is_unchanged() {
     assert_eq!(err.lines().last(), Some(notice().as_str()), "{err}");
 }
 
+/// A `git` on PATH that logs each `ls-remote` (what the update check runs)
+/// before running the real git.
+struct Tracer {
+    dir: TestDir,
+}
+
+impl Tracer {
+    fn new() -> Tracer {
+        let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|d| d.join("git"))
+            .find(|p| p.is_file())
+            .expect("git on PATH");
+        let dir = TestDir::new();
+        let log = dir.path().join("ls-remote.log");
+        let script = format!(
+            "#!/bin/sh\ncase \" $* \" in *' ls-remote '*) echo \"$@\" >> '{}';; esac\nexec '{}' \"$@\"\n",
+            log.display(),
+            real.display()
+        );
+        let git = dir.path().join("git");
+        std::fs::write(&git, script).unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Tracer { dir }
+    }
+
+    fn path(&self) -> String {
+        path_with(self.dir.path())
+    }
+
+    /// Update checks that asked `url` so far.
+    fn queries(&self, url: &str) -> usize {
+        std::fs::read_to_string(self.dir.path().join("ls-remote.log"))
+            .map_or(0, |s| s.lines().filter(|l| l.ends_with(url)).count())
+    }
+}
+
+/// Runs `cmd` and returns once it and everything it started, the detached
+/// update check included, have exited: each inherits the write end of a
+/// pipe, so EOF on the read end means none is left.
+fn settled(cmd: &mut Command) -> Output {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let (mut r, w) = std::io::pipe().unwrap();
+    let fd = w.as_raw_fd();
+    // SAFETY: fcntl is async-signal-safe; clears close-on-exec on our fd only.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd.output().unwrap();
+    drop(w);
+    r.read_to_end(&mut Vec::new()).unwrap();
+    out
+}
+
 #[test]
 fn checks_at_most_once_a_day() {
     let f = fx(&[tag(&up(1))]);
-    f.ok(&["status"]);
-    let st = f.wait_checked();
-    f.ok(&["run", "t1"]);
-    f.ok(&["status"]);
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    assert_eq!(f.state().checked_at, st.checked_at, "no second check");
+    let t = Tracer::new();
+    let run = |args: &[&str]| {
+        let out = settled(f.cmd_with(BIN, args).env("PATH", t.path()));
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+    };
+    run(&["status"]);
+    assert_eq!(t.queries(&f.rel.url()), 1);
+    let st = f.state();
+    assert_eq!(st.latest.as_deref(), Some(up(1).as_str()), "{st:?}");
+    run(&["run", "t1"]);
+    run(&["status"]);
+    assert_eq!(t.queries(&f.rel.url()), 1, "no second check");
+    assert_eq!(f.state().checked_at, st.checked_at);
 
     // A day later the next command checks again.
     let mut old = f.state();
@@ -176,23 +243,23 @@ fn checks_at_most_once_a_day() {
     old.save(&f.env.paths());
     f.rel.commit("x", "x");
     f.rel.tag(&tag(&up(2)));
-    f.ok(&["status"]);
-    wait_until("second check", || {
-        (f.state().latest == Some(up(2))).then_some(())
-    });
+    run(&["status"]);
+    assert_eq!(t.queries(&f.rel.url()), 2);
+    assert_eq!(f.state().latest, Some(up(2)));
 }
 
 #[test]
 fn off_switches_never_check_or_notify() {
     let f = fx(&[tag(&up(1))]);
+    let t = Tracer::new();
     // Environment variable.
-    let out = f
-        .cmd_with(BIN, &["run", "t1"])
-        .env(update::ENV_OFF, "1")
-        .output()
-        .unwrap();
+    let out = settled(
+        f.cmd_with(BIN, &["run", "t1"])
+            .env(update::ENV_OFF, "1")
+            .env("PATH", t.path()),
+    );
     assert!(out.status.success());
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(t.queries(&f.rel.url()), 0, "nothing checked");
     assert!(!f.state_file().exists(), "nothing checked");
     let out = f
         .cmd_with(BIN, &["doctor", "--json"])
@@ -212,8 +279,10 @@ fn off_switches_never_check_or_notify() {
         ..State::default()
     }
     .save(&f.env.paths());
-    let out = f.ok(&["run", "t2"]);
+    let out = settled(f.cmd_with(BIN, &["run", "t2"]).env("PATH", t.path()));
+    assert!(out.status.success(), "{}", stderr(&out));
     assert!(!stderr(&out).contains("available"), "{}", stderr(&out));
+    assert_eq!(t.queries(&f.rel.url()), 0, "no check started");
     assert_eq!(f.state().checked_at, None, "no check started");
     let out = f.out(&["doctor", "--json"]);
     assert_eq!(
@@ -225,18 +294,20 @@ fn off_switches_never_check_or_notify() {
 #[test]
 fn failed_check_is_silent() {
     let f = fx(&[]);
-    let out = f
-        .cmd_with(BIN, &["run", "t1"])
-        .env(update::ENV_URL, f.remote.root().join("missing.git"))
-        .output()
-        .unwrap();
+    let t = Tracer::new();
+    let missing = format!("file://{}", f.remote.root().join("missing.git").display());
+    let out = settled(
+        f.cmd_with(BIN, &["run", "t1"])
+            .env(update::ENV_URL, &missing)
+            .env("PATH", t.path()),
+    );
     assert!(out.status.success());
+    assert_eq!(t.queries(&missing), 1, "the check ran");
     assert!(
         !stderr(&out).contains("warning") && !stderr(&out).contains("update"),
         "{}",
         stderr(&out)
     );
-    std::thread::sleep(std::time::Duration::from_millis(500));
     let st = f.state();
     assert!(st.checked_at.is_some() && st.latest.is_none(), "{st:?}");
     let out = f.out(&["doctor", "--json"]);
@@ -806,10 +877,14 @@ fn source_install_reinstalls_from_the_checkout_only_when_it_moved() {
         );
         assert!(!log.exists(), "cargo not run");
     } else {
-        assert!(out.status.success(), "{}", stderr(&out));
         assert_eq!(
             std::fs::read_to_string(&log).unwrap(),
             format!("install --locked --path {}\n", src.display())
         );
+        // The fake cargo installs nothing: the bitgit in use is still this one.
+        assert_eq!(out.status.code(), Some(1));
+        let err = stderr(&out);
+        assert!(err.contains("the bitgit in use is not upgraded"), "{err}");
+        assert!(err.contains("put that directory first on PATH"), "{err}");
     }
 }

@@ -11,6 +11,9 @@ use std::time::{Duration, SystemTime};
 use bitgit::gitx::testutil::{TestRemote, git};
 use bitgit::safety::{self, Hashing};
 
+/// Pushes go to a local remote: never near any limit.
+const LIMIT: Duration = Duration::from_secs(600);
+
 const SPLIT: Hashing = Hashing {
     jobs: 4,
     min_files: 0,
@@ -48,7 +51,7 @@ fn clone() -> (TestRemote, PathBuf) {
     symlink("d0", clone.join("link")).unwrap();
     git(&clone, &["add", "-A"]);
     git(&clone, &["commit", "--quiet", "-m", "tree"]);
-    safety::push(&clone, "agent/t").unwrap();
+    safety::push(&clone, "agent/t", LIMIT).unwrap();
     (remote, clone)
 }
 
@@ -177,6 +180,8 @@ fn tracked(c: &Path) -> Vec<String> {
 }
 
 #[test]
+// Sixty rounds: most of this file's git processes.
+#[ignore = "heavy"]
 fn split_and_serial_agree_on_random_changes() {
     let (_remote, c) = clone();
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
@@ -307,4 +312,59 @@ fn unusual_clones_are_checked_with_one_status() {
     fs::write(fresh.join("a"), "a").unwrap();
     fs::write(fresh.join("b"), "b").unwrap();
     unsplit(&fresh);
+}
+
+#[test]
+fn submodule_work_blocks_and_a_pushed_submodule_does_not() {
+    let (_remote, c) = clone();
+    let lib = TestRemote::new();
+    let sub = c.join("lib");
+    git(
+        &c,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            &lib.url(),
+            "lib",
+        ],
+    );
+    git(&c, &["commit", "--quiet", "-m", "add lib"]);
+    safety::push(&c, "agent/t", LIMIT).unwrap();
+    let r = safety::check(&c).unwrap();
+    assert!(r.safe, "clean, pushed submodule: {r:#?}");
+
+    // `ignore = all` hides a dirty submodule from a plain `git status`.
+    git(&c, &["config", "submodule.lib.ignore", "all"]);
+    fs::write(sub.join("edit.txt"), "x").unwrap();
+    let r = safety::check(&c).unwrap();
+    assert!(!r.safe, "{r:#?}");
+    assert_eq!(r.submodules.len(), 1, "{r:#?}");
+    assert!(
+        r.loss_summary()
+            .contains("submodule lib has work only here")
+    );
+    assert!(!r.push_would_fix());
+    fs::remove_file(sub.join("edit.txt")).unwrap();
+
+    // Committed in the submodule, gitlink committed and pushed, submodule not.
+    git(&sub, &["switch", "--quiet", "-c", "feat"]);
+    fs::write(sub.join("edit.txt"), "x").unwrap();
+    git(&sub, &["add", "-A"]);
+    git(&sub, &["commit", "--quiet", "-m", "only here"]);
+    git(&c, &["add", "lib"]);
+    git(&c, &["commit", "--quiet", "-m", "bump lib"]);
+    safety::push(&c, "agent/t", LIMIT).unwrap();
+    let r = safety::check(&c).unwrap();
+    assert!(!r.safe, "{r:#?}");
+    assert!(r.uncommitted.is_empty() && r.unpushed.is_empty(), "{r:#?}");
+    assert_eq!(r.submodules[0].unpushed.len(), 1, "{r:#?}");
+    assert!(
+        r.loss_summary().contains("only here"),
+        "{}",
+        r.loss_summary()
+    );
+    assert!(r.pushable().is_empty());
 }

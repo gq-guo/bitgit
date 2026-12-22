@@ -236,6 +236,60 @@ pub fn lock_task(task: &crate::manifest::Task) -> Result<crate::lock::Lock> {
     })
 }
 
+/// One repo's failure in `--json` output: its name and [`Error::to_json`].
+#[derive(Debug, serde::Serialize)]
+pub struct FailedRepo {
+    pub name: String,
+    #[serde(flatten)]
+    pub error: serde_json::Value,
+}
+
+pub fn failed_repos(failures: &[(String, Error)]) -> Vec<FailedRepo> {
+    failures
+        .iter()
+        .map(|(name, e)| FailedRepo {
+            name: name.clone(),
+            error: e.to_json(),
+        })
+        .collect()
+}
+
+/// One error for some of `total` repos failing, e.g. "1 of 2 repos failed
+/// (web: ...)"; each failure's reason, hint and detail go in the detail.
+pub fn partial_failure(
+    total: usize,
+    failures: Vec<(String, Error)>,
+    failed: &str,
+    rerun: &str,
+) -> Error {
+    let detail: Vec<String> = failures
+        .iter()
+        .map(|(name, e)| {
+            let mut s = format!("{name}: {}\n  hint: {}", e.reason, e.hint);
+            if let Some(d) = &e.detail {
+                s.push_str(&format!("\n  {}", d.trim_end().replace('\n', "\n  ")));
+            }
+            s
+        })
+        .collect();
+    let first = &failures[0];
+    // One failure: its own hint is the next command.
+    let hint = match failures.as_slice() {
+        [(_, e)] => e.hint.clone(),
+        _ => format!("fix the cause, then rerun {rerun}"),
+    };
+    Error::new(
+        format!(
+            "{} of {total} repos {failed} ({}: {})",
+            failures.len(),
+            first.0,
+            first.1.reason
+        ),
+        hint,
+    )
+    .with_detail(detail.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{current_branch, max_parallel, parallel, shell_quote};

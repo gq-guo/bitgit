@@ -55,9 +55,9 @@ git clone https://github.com/gq-guo/bitgit && cd bitgit
 cargo install --locked --path .
 ```
 
-`bitgit --version` shows the installed version and the commit it was built from, e.g. `bitgit 0.0.7 (abc1234 2026-01-01)`; `-dirty` is added when the checkout had uncommitted changes.
+`bitgit --version` shows the installed version and the commit it was built from, e.g. `bitgit 0.0.8 (abc1234 2026-01-01)`; `-dirty` is added when the checkout had uncommitted changes.
 
-For AI agents: bitgit ships a skill, `skills/bitgit` (a `SKILL.md` in the Agent Skills format). Link it into the skills directory your agent reads, and agents will use bitgit to create tasks in any project that has a `.bitgit.toml`:
+For AI agents: bitgit ships a skill, `skills/bitgit` (a `SKILL.md` in the Agent Skills format), and the binary carries a copy. `bitgit skill install` writes it into the skills directories your agents read, and agents will use bitgit to create tasks in any project that has a `.bitgit.toml`:
 
 | Skills directory | Read by |
 |---|---|
@@ -66,25 +66,27 @@ For AI agents: bitgit ships a skill, `skills/bitgit` (a `SKILL.md` in the Agent 
 | `~/.gemini/config/skills/` | Google Antigravity |
 
 ```bash
-SKILL="$(brew --prefix)/share/bitgit/skills/bitgit"   # Homebrew; in a package or source checkout: SKILL="$PWD/skills/bitgit"
-for d in ~/.claude/skills ~/.agents/skills; do mkdir -p "$d" && ln -sfn "$SKILL" "$d/bitgit"; done   # keep only the directories your agents read
+bitgit skill install                           # into each directory of the table that exists
+bitgit skill install --dir ~/.copilot/skills   # or into the one you name (created if missing)
 ```
+
+`bitgit doctor` reports a copy that differs from the installed bitgit, and `bitgit upgrade` refreshes the copies in these three directories (after upgrading, rerun `skill install --dir` for any other). Alternatively, link the skill, which then follows its source; `skill install` leaves a link alone: `ln -sfn "$(brew --prefix)/share/bitgit/skills/bitgit" ~/.claude/skills/bitgit` (in a package or source checkout, `"$PWD/skills/bitgit"`).
 
 [Use with AI agents](https://gq-guo.github.io/bitgit/#agents) lists each agent's own directory and covers agents that have no skills.
 
-Requirements (`bitgit doctor` checks each one):
+Requirements:
 
 - git 2.36 or newer.
 - `BITGIT_HOME` (default `~/.bitgit`) and the project directory on the same volume.
-- A filesystem with copy-on-write: APFS on macOS, or a Linux filesystem with reflink (tested on btrfs). Without it (e.g. ext4) bitgit still works, but every task gets its own copy of the working tree files `setup` commands are not run, and `doctor` reports `warn`.
+- A filesystem with copy-on-write: APFS on macOS, or a Linux filesystem with reflink (tested on btrfs). Without it (e.g. ext4) bitgit still works, but every task gets its own copy of the working tree files, `setup` commands are not run, and `doctor` reports `warn`.
 - `done --pr` needs `gh`, logged in.
 - For ssh remotes, bitgit's own fetches and pushes run ssh with `BatchMode=yes` and share one connection for 60 s: a key with a passphrase must be in ssh-agent. `BITGIT_SSH_MUX=0` turns both off; your own `core.sshCommand`, `GIT_SSH` or `GIT_SSH_COMMAND` is left alone.
 
-Run this once after installing:
+`bitgit doctor` checks git, the filesystem and volume of `BITGIT_HOME`, and that `gh` is on PATH and logged in (`gh auth status`). Before `bitgit init` or the first `bitgit run` creates `BITGIT_HOME`, it probes copy-on-write and hard links in the directory that will hold it; the same-volume check waits until a project is registered. It never checks that your key is in ssh-agent (`ssh-add -l`). Run it after installing, and again after `bitgit init`:
 
 ```console
 $ bitgit doctor
-ok    bitgit: bitgit 0.0.7 (abc1234 2026-01-01) [/Users/x/src/bitgit]
+ok    bitgit: bitgit 0.0.8 (abc1234 2026-01-01) [/Users/x/src/bitgit]
 ok    git: git version 2.56.0
 ok    filesystem: copy-on-write supported [/Users/x/.bitgit/templates]
 ok    filesystem: hard links work [/Users/x/.bitgit]
@@ -92,8 +94,8 @@ ok    volume: 1 registered project(s) on the volume of BITGIT_HOME
 ok    uploadpack: 5 template(s) and task clone(s) point to an existing bitgit
 ok    template-config: 3 template(s) configured
 ok    residue: no leftovers
-ok    gh: gh found [/usr/local/bin/gh]
-ok    update: 0.0.7 is the latest release (checked less than an hour ago)
+ok    gh: gh found, logged in [/usr/local/bin/gh]
+ok    update: 0.0.8 is the latest release (checked less than an hour ago)
 ```
 
 ## Quick start
@@ -142,7 +144,7 @@ Say the project directory `~/work/shop` already holds two clones, `api` and `web
 
    Use `--push` to push without opening pull requests; if you already pushed yourself, just run `bitgit done PROJ-70`.
 
-   If anything would be lost, `done` deletes nothing; the `hint:` line says what to run next:
+   If anything would be lost, `done` deletes nothing; the `hint:` line says what to run next (files git ignores are not checked: they go with the task):
 
    ```console
    $ bitgit done PROJ-70

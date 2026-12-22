@@ -66,11 +66,12 @@ $linux_intel
 
   def caveats
     <<~EOS
-      To let coding agents use bitgit, link its skill into the skills
-      directory your agent reads. Claude Code:
-        mkdir -p ~/.claude/skills
+      To let coding agents use bitgit, install its skill into the skills
+      directories they read (~/.claude/skills for Claude Code; Codex,
+      GitHub Copilot CLI, Cursor and OpenCode read ~/.agents/skills):
+        bitgit skill install
+      or link it, to follow upgrades without bitgit doctor --fix:
         ln -sfn #{opt_pkgshare}/skills/bitgit ~/.claude/skills/bitgit
-      Codex, GitHub Copilot CLI, Cursor and OpenCode read ~/.agents/skills.
       Other agents: https://gq-guo.github.io/bitgit/#agents
     EOS
   end

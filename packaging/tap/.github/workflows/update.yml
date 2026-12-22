@@ -3,6 +3,8 @@
 # Runs every hour and by hand. The formula is the Release asset bitgit.rb;
 # it is committed only after these checks pass: valid Ruby, class Bitgit,
 # every URL inside the Release's download directory, version equal to the tag.
+# GitHub disables the schedule after 60 days without repository activity, so
+# each bitgit release re-enables and runs it by hand (see README.md).
 name: update
 
 on:

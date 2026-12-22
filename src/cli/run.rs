@@ -54,6 +54,9 @@ struct Output {
     cwd: PathBuf,
     resumed: bool,
     repos: Vec<RepoOutput>,
+    /// Repos that could not be built, each with its own error (only on failure).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    failed: Vec<common::FailedRepo>,
 }
 
 #[derive(Debug, Serialize)]
@@ -113,12 +116,36 @@ pub fn run(args: Args) -> Result<()> {
     //    resumes only the repos it already has.
     let existing = task.load()?.filter(|m| !m.repos.is_empty());
     let resumed = existing.is_some();
-    let specs = match (&existing, args.repos.is_empty()) {
-        (Some(m), true) => m
-            .repos
-            .iter()
-            .filter_map(|e| project.repo(&e.name).cloned())
-            .collect(),
+    let specs: Vec<RepoSpec> = match (&existing, args.repos.is_empty()) {
+        (Some(m), true) => {
+            // A repo renamed or removed in .bitgit.toml: its clone and work stay on disk.
+            for e in m.repos.iter().filter(|e| project.repo(&e.name).is_none()) {
+                diag::warn(format!(
+                    "repo {} of task {} is no longer in .bitgit.toml; skipped, its clone stays at {}",
+                    e.name,
+                    task.id(),
+                    e.path.display()
+                ));
+            }
+            let specs: Vec<RepoSpec> = m
+                .repos
+                .iter()
+                .filter_map(|e| project.repo(&e.name).cloned())
+                .collect();
+            if specs.is_empty() {
+                return Err(Error::new(
+                    format!(
+                        "task {}: none of its repos is in .bitgit.toml any more",
+                        task.id()
+                    ),
+                    format!(
+                        "put the repo back in .bitgit.toml, or bitgit done {}",
+                        task.id()
+                    ),
+                ));
+            }
+            specs
+        }
         _ => select(&project.repos, &args.repos)?,
     };
     let mut m = existing.unwrap_or_else(|| TaskManifest::new(task.id().clone(), &root));
@@ -209,7 +236,15 @@ pub fn run(args: Args) -> Result<()> {
         }
     }
     if !failures.is_empty() {
-        return Err(partial_failure(task.id(), &specs, failures));
+        // Nothing was built: a failed base stops the run before any clone.
+        let out = Output {
+            task: task.id().to_string(),
+            cwd: task.dir(),
+            resumed,
+            repos: Vec::new(),
+            failed: common::failed_repos(&failures),
+        };
+        return Err(run_failed(task.id(), specs.len(), failures).with_partial(out));
     }
     task.save(&m)?;
     if resumed {
@@ -263,9 +298,6 @@ pub fn run(args: Args) -> Result<()> {
             Err(e) => failures.push((spec.name.clone(), e)),
         }
     }
-    if !failures.is_empty() {
-        return Err(partial_failure(task.id(), &specs, failures));
-    }
 
     // 5. Result.
     let out = Output {
@@ -273,7 +305,11 @@ pub fn run(args: Args) -> Result<()> {
         cwd: task.dir(),
         resumed,
         repos,
+        failed: common::failed_repos(&failures),
     };
+    if !failures.is_empty() {
+        return Err(run_failed(task.id(), specs.len(), failures).with_partial(out));
+    }
     if args.json {
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
@@ -526,18 +562,47 @@ fn resolve_base(
     // Origin has the branch (a pushed PR branch): go on from it, never
     // start it over from the base and leave its commits behind.
     let continues = match (store.resolve(b).ok(), task_ref) {
-        (None, _) => None,
+        (None, _) => {
+            // The Store only has the branches the fetch patterns name: origin may have this one.
+            if !branches.is_empty() && !fetch_covers(branches, b) {
+                diag::warn(format!(
+                    "{}: branch {b} is outside the fetch patterns of {} in config.toml; if origin has it, it is not continued: a new {b} starts from {r}",
+                    spec.name, entry.id
+                ));
+            }
+            None
+        }
         (Some(_), Some(name)) => {
             return Err(Error::new(
                 format!("{b} already exists on origin; --ref {name} would start it over from {r}"),
                 format!(
-                    "bitgit run {task} -b {b} without --ref adds to it; another -b name starts a new branch from --ref {name}"
+                    "bitgit run {task} -b {} without --ref adds to it; another -b name starts a new branch from --ref {name}",
+                    quote_if_needed(b)
                 ),
             ));
         }
         (Some(sha), None) => Some(sha),
     };
     Ok((base, continues))
+}
+
+/// `b` matches one of the Store's `fetch` patterns (names or one-`*` globs).
+fn fetch_covers(patterns: &[String], b: &str) -> bool {
+    patterns.iter().any(|p| match p.split_once('*') {
+        Some((pre, post)) => {
+            b.len() >= pre.len() + post.len() && b.starts_with(pre) && b.ends_with(post)
+        }
+        None => p == b,
+    })
+}
+
+/// `b` as typed, shell-quoted only when it has characters a shell could take apart.
+fn quote_if_needed(b: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._/-".contains(c);
+    match b.chars().all(plain) {
+        true => b.to_owned(),
+        false => common::shell_quote(b),
+    }
 }
 
 /// `" (it has a, b)"`: up to 5 Store branches whose name contains `name`,
@@ -608,32 +673,25 @@ pub(crate) fn default_branch(store: &Path) -> Result<String> {
         .ok_or_else(|| Error::new(format!("Store HEAD is {head}"), "bitgit sync"))
 }
 
-fn partial_failure(task: &TaskId, specs: &[RepoSpec], failures: Vec<(String, Error)>) -> Error {
-    let detail: Vec<String> = failures
-        .iter()
-        .map(|(name, e)| {
-            let mut s = format!("{name}: {}\n  hint: {}", e.reason, e.hint);
-            if let Some(d) = &e.detail {
-                s.push_str(&format!("\n  {}", d.trim_end().replace('\n', "\n  ")));
-            }
-            s
-        })
-        .collect();
-    let first = &failures[0];
-    // One failure: its own hint is the next command.
-    let hint = match failures.as_slice() {
-        [(_, e)] => e.hint.clone(),
-        _ => format!("fix the cause, then rerun bitgit run {task}"),
-    };
-    Error::new(
-        format!(
-            "{} of {} repos failed ({}: {})",
-            failures.len(),
-            specs.len(),
-            first.0,
-            first.1.reason
-        ),
-        hint,
-    )
-    .with_detail(detail.join("\n"))
+fn run_failed(task: &TaskId, total: usize, failures: Vec<(String, Error)>) -> Error {
+    common::partial_failure(total, failures, "failed", &format!("bitgit run {task}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fetch_covers_names_and_one_star_globs() {
+        let p = ["main".to_owned(), "release/*".to_owned()];
+        assert!(fetch_covers(&p, "main") && fetch_covers(&p, "release/1.2"));
+        assert!(!fetch_covers(&p, "feat/x") && !fetch_covers(&p, "mainx"));
+    }
+
+    #[test]
+    fn branch_is_quoted_only_when_a_shell_would_split_it() {
+        assert_eq!(quote_if_needed("feat/PROJ-1_x.y"), "feat/PROJ-1_x.y");
+        assert_eq!(quote_if_needed("feat/a&b"), "'feat/a&b'");
+        assert_eq!(quote_if_needed("it's"), r"'it'\''s'");
+    }
 }

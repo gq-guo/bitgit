@@ -15,7 +15,7 @@
 <a class="skip" href="#content">Skip to content</a>
 
 <header class="topbar">
-  <a class="brand" href="index.html"><img src="icon.svg" alt="" width="28" height="28">bitgit <span class="ver">0.0.7</span></a>
+  <a class="brand" href="index.html"><img src="icon.svg" alt="" width="28" height="28">bitgit <span class="ver">0.0.8</span></a>
   <span class="spacer"></span>
   <nav aria-label="Site">
     <a href="zh/index.html" hreflang="zh-CN" lang="zh-CN">简体中文</a>
@@ -132,12 +132,12 @@ cargo install --locked --path .</code></pre></div>
 <ul>
   <li>git 2.36 or newer.</li>
   <li><code>BITGIT_HOME</code> (default <code>~/.bitgit</code>) and your project directory on the <strong>same volume</strong>.</li>
-  <li>A filesystem with copy-on-write: APFS on macOS, or a Linux filesystem with reflink (tested on btrfs). Without it (ext4, for example) bitgit still works, but every task gets its own copy of the working tree files <code>setup</code> commands are not run, and <code>doctor</code> reports <code>warn</code>.</li>
+  <li>A filesystem with copy-on-write: APFS on macOS, or a Linux filesystem with reflink (tested on btrfs). Without it (ext4, for example) bitgit still works, but every task gets its own copy of the working tree files, <code>setup</code> commands are not run, and <code>doctor</code> reports <code>warn</code>.</li>
   <li><code>gh</code>, logged in, only for <code>done --pr</code>.</li>
 </ul>
-<p>Run <code>bitgit doctor</code> once after installing; it checks each of these:</p>
+<p><code>bitgit doctor</code> checks git, the filesystem and volume of <code>BITGIT_HOME</code>, and that <code>gh</code> is on PATH and logged in (<code>gh auth status</code>). Before <code>bitgit init</code> or the first <code>bitgit run</code> creates <code>BITGIT_HOME</code>, it probes copy-on-write and hard links in the directory that will hold it; the same-volume check waits until a project is registered. It never checks that your key is in ssh-agent (<code>ssh-add -l</code>). Run it after installing, and again after <code>bitgit init</code>:</p>
 <div class="code"><pre class="console"><code>$ bitgit doctor
-ok    bitgit: bitgit 0.0.7 (abc1234 2026-01-01) [/Users/x/src/bitgit]
+ok    bitgit: bitgit 0.0.8 (abc1234 2026-01-01) [/Users/x/src/bitgit]
 ok    git: git version 2.56.0
 ok    filesystem: copy-on-write supported [/Users/x/.bitgit/templates]
 ok    filesystem: hard links work [/Users/x/.bitgit]
@@ -145,9 +145,9 @@ ok    volume: 1 registered project(s) on the volume of BITGIT_HOME
 ok    uploadpack: 5 template(s) and task clone(s) point to an existing bitgit
 ok    template-config: 3 template(s) configured
 ok    residue: no leftovers
-ok    gh: gh found [/usr/local/bin/gh]
-ok    update: 0.0.7 is the latest release (checked less than an hour ago)</code></pre></div>
-<p><code>bitgit --version</code> prints the version and the commit it was built from, such as <code>bitgit 0.0.7 (abc1234 2026-01-01)</code>; <code>-dirty</code> is added when the build had uncommitted changes.</p>
+ok    gh: gh found, logged in [/usr/local/bin/gh]
+ok    update: 0.0.8 is the latest release (checked less than an hour ago)</code></pre></div>
+<p><code>bitgit --version</code> prints the version and the commit it was built from, such as <code>bitgit 0.0.8 (abc1234 2026-01-01)</code>; <code>-dirty</code> is added when the build had uncommitted changes.</p>
 
 <h2 id="quick-start">Quick start <a class="anchor" href="#quick-start" aria-label="Link to this section">#</a></h2>
 
@@ -155,7 +155,7 @@ ok    update: 0.0.7 is the latest release (checked less than an hour ago)</code>
 
 <ol class="steps">
 <li>
-<p><strong>Describe the project once.</strong> <code>init</code> looks at the clones one level down and writes <code>.bitgit.toml</code>. It does not touch the network.</p>
+<p><strong>Describe the project once.</strong> <code>init</code> looks at the clones one level down and writes <code>.bitgit.toml</code>. It does not touch the network. It keeps each origin URL as configured and warns when one carries credentials (<code>https://user:token@...</code>), since the file is often committed: use a credential helper or an ssh URL instead.</p>
 <div class="code"><pre class="console"><code>$ cd ~/work/shop
 $ bitgit init
 wrote /Users/x/work/shop/.bitgit.toml
@@ -288,7 +288,7 @@ templates:
   github.com-acme-api  0m old
   github.com-acme-web  0m old</code></pre></div>
 <p>When many tasks fetch at the same moment, the store makes one request to GitHub and serves them all.</p>
-<p>Scripts and agents can ask for JSON. <code>run</code>, <code>status</code>, <code>gc</code> and <code>doctor</code> accept <code>--json</code>; <code>done</code> accepts it together with <code>--pr</code>.</p>
+<p>Scripts and agents can ask for JSON. <code>run</code>, <code>done</code>, <code>sync</code>, <code>status</code>, <code>gc</code> and <code>doctor</code> accept <code>--json</code>. When <code>run</code>, <code>done</code> or <code>sync</code> fails, stdout still carries one object: it has <code>error</code> (<code>reason</code>, <code>hint</code>, <code>detail</code>) and still lists what succeeded (<code>run</code> names the repos it could not build under <code>failed</code>, <code>done</code> gives each repo's check under <code>verdicts</code>). Mistyped flags are reported on stderr only.</p>
 <div class="code"><pre class="console"><code>$ bitgit run PROJ-73 --repo api --json
 {
   "task": "PROJ-73",
@@ -316,9 +316,11 @@ templates:
   <li>A non-empty stash.</li>
   <li>A rebase, merge, cherry-pick or similar in progress.</li>
   <li>An extra linked worktree.</li>
+  <li>A checked-out submodule with uncommitted files, a stash or commits on none of its remote-tracking branches, even with <code>ignore = all</code>; <code>--push</code> never pushes submodules, so push from inside them.</li>
   <li>Anything in the task directory that bitgit did not put there, such as notes an agent wrote next to the clones. bitgit's own are the manifest, the clones, their <code>&lt;repo&gt;.tmp</code> staging directories, <code>.trash-*</code> directories and <code>.bitgit-tmp-*</code> temp files; Finder's <code>.DS_Store</code> goes with the task too.</li>
 </ul>
 <p>A task with several repos is all or nothing: if one repo does not pass, every repo is kept.</p>
+<p>Files git ignores are not checked: a local env file, a local database or ignored notes inside a clone are deleted with the task without being listed. Move anything worth keeping out of the task directory first, or commit it.</p>
 
 <h3 id="done-fixes">Each message and its fix <a class="anchor" href="#done-fixes" aria-label="Link to this section">#</a></h3>
 <p>Line 1 says why, the <code>hint:</code> line is the command to run next, and the rest lists what would be lost.</p>
@@ -333,9 +335,9 @@ templates:
     <tr><td class="wrap"><code>origin already has it and this clone never pushed it; move its commits</code></td><td>A branch with that name belongs to someone else. Rename yours as the hint says, then <code>done --push</code>.</td></tr>
     <tr><td class="wrap"><code>origin already has it and this clone never pushed it; if it is yours to push</code></td><td>You checked out an existing remote branch and committed on it. If it really is yours to update, run the hinted <code>git -C … push origin &lt;branch&gt;</code>, then <code>bitgit done &lt;task&gt;</code>. Do not rename it: that opens a second pull request.</td></tr>
     <tr><td class="wrap"><code>origin has commits on it this clone does not have</code></td><td>The branch you continued moved on the remote. Run the hinted <code>git -C … pull --rebase origin &lt;branch&gt;</code>, resolve conflicts, run <code>done</code> again. If the pull brings nothing, run <code>bitgit sync</code> and pull again.</td></tr>
-    <tr><td class="wrap"><code>cannot verify: push of … failed</code></td><td>git rejected the push, usually because someone pushed to the branch in the meantime. Pull with rebase, then run <code>done</code> again.</td></tr>
+    <tr><td class="wrap"><code>cannot verify: push of … failed</code></td><td>git rejected the push, usually because someone pushed to the branch in the meantime. Pull with rebase, then run <code>done</code> again. Branches of other repos may already be pushed: the message lists them under <code>already pushed by this run</code>.</td></tr>
     <tr><td class="wrap"><code>files not made by bitgit</code>, hint <code>move them out of …</code></td><td>Files or directories sit in the task directory next to the clones. Move what you want to keep into a clone (and commit it) or out of <code>.agents/</code>, then run <code>done</code> again. Nothing is pushed while they are there. <code>--discard</code> deletes them with the task.</td></tr>
-    <tr><td class="wrap"><code>could not ask &lt;url&gt; whether it has them</code></td><td>Network or authentication problem. Check with <code>git ls-remote &lt;push url&gt;</code> and try again.</td></tr>
+    <tr><td class="wrap"><code>could not ask &lt;url&gt; whether it has them</code></td><td>Network or authentication problem; git's message follows the URL. Run the hinted <code>git -C … push --dry-run origin &lt;branch&gt;</code> until it succeeds, then try again. Do not rename the branch.</td></tr>
     <tr><td class="wrap">a pull request line says <code>failed</code></td><td>Branches were pushed and the task is kept. Fix the <code>gh</code> error (for example <code>gh auth status</code>), then run <code>done --pr</code> again.</td></tr>
   </tbody>
 </table></div>
@@ -428,7 +430,7 @@ title_prefix = { testing = "[WIP] " }</code></pre></div>
 <p>The body still comes from <code>--fill</code>, and titles of existing pull requests are not changed.</p>
 
 <h3 id="setup"><code>setup</code> and <code>sparse</code> <a class="anchor" href="#setup" aria-label="Link to this section">#</a></h3>
-<p><code>setup</code> runs inside the repo's template when it is made, and again whenever the template is refreshed (by <code>run</code> once it is older than <code>[template] max_age</code>, by <code>sync</code> when it is behind) or rebuilt by <code>gc</code>. Every task clone is a copy of the template, so it starts with the installed dependencies at no cost. Two rules:</p>
+<p><code>setup</code> runs inside the repo's template when it is made, and again whenever the template is refreshed (by <code>run</code> once it is older than <code>[template] max_age</code>, by <code>sync</code> when it is behind) or rebuilt by <code>gc</code>. Every task clone is a copy of the template, so it starts with the installed dependencies at no cost. Changes <code>setup</code> makes to tracked files (a rewritten lockfile, say) stay in the template only: every task clone starts with its tracked files exactly as committed. Three rules:</p>
 <ul>
   <li>Only output that does not depend on its path belongs in <code>setup</code>, such as <code>node_modules</code>. Directories that record absolute paths, like a Python <code>.venv</code>, break when copied; install those inside the task clone.</li>
   <li>The output must be ignored by the repo's <code>.gitignore</code>. Otherwise <code>done</code> sees it as uncommitted files and refuses.</li>
@@ -447,7 +449,7 @@ src</code></pre></div>
 <p>With copy-on-write, working tree files take no extra space anyway, so <code>sparse</code> mainly helps very large working trees and filesystems without copy-on-write. Do not use it in repos whose tests need the whole tree.</p>
 
 <h3 id="global-config">Global settings <a class="anchor" href="#global-config" aria-label="Link to this section">#</a></h3>
-<p>Machine-wide settings live in <code>~/.bitgit/config.toml</code> (inside <code>BITGIT_HOME</code>). The file is optional; these are the defaults:</p>
+<p>Machine-wide settings live in <code>~/.bitgit/config.toml</code> (inside <code>BITGIT_HOME</code>). The file is optional. These settings have defaults, shown here:</p>
 <div class="code"><pre class="toml"><code>[freshness]
 ttl = "30s"        # how long a store fetch counts as fresh
 fetch_timeout = "1h"  # the first clone of a store still running after this is stopped
@@ -458,7 +460,15 @@ max_age = "24h"    # run refreshes a template older than this
 
 [update]
 check = true       # daily check for a new release</code></pre></div>
-<p>Durations take a unit: <code>s</code>, <code>m</code>, <code>h</code> or <code>d</code>. <code>fetch_timeout</code> limits the first clone of a store and <code>refresh_timeout</code> each later fetch; one still running then is stopped. If only <code>fetch_timeout</code> is set, it limits both, as before. While another bitgit is fetching, <code>run</code> waits at most 60 seconds, then goes on with the data it has and prints a warning (<code>--fresh</code> keeps waiting).</p>
+<p>Durations take a unit: <code>s</code>, <code>m</code>, <code>h</code> or <code>d</code>. <code>ttl</code> is how long a store fetch counts as fresh. <code>fetch_timeout</code> limits the first clone of a store and <code>refresh_timeout</code> each later fetch; one still running then is stopped. If only <code>fetch_timeout</code> is set, it limits both, as before. While another bitgit is fetching, <code>run</code> waits at most 60 seconds, then goes on with the data it has and prints a warning (<code>--fresh</code> keeps waiting). <code>max_age</code> is the age at which <code>run</code> refreshes a template, and <code>check</code> turns the daily check for a new release on or off.</p>
+<p>Two more sections have no default and are empty unless you add them:</p>
+<div class="code"><pre class="toml"><code>[alias]
+"github.com-acme-shop-api" = "github.com-acme-api"   # old repo id = new repo id
+
+[repo."github.com-acme-monorepo"]
+fetch = ["main", "release/*"]   # the only branches its store fetches</code></pre></div>
+<p>A repo id is the remote's host and path joined by <code>-</code>, without <code>.git</code> (<code>github.com-acme-api</code>): the names <code>status</code> lists under <code>stores:</code>. <code>[alias]</code> is for a repository that moved or was renamed: projects whose URL still gives the old id use the new id's store instead of building a second one. Aliases can chain; a cycle is an error.</p>
+<p><code>fetch</code> narrows the store of one very large repo to these branches (names or globs with one <code>*</code>) plus all tags; it must include the default branch. Branches outside the patterns do not exist for bitgit: <code>run --ref</code> on one fails with <code>no branch</code>, and <code>run -b</code> with its name starts a new branch from the base instead of continuing the one on origin. <code>fetch</code> takes effect when the store is created; a store that already exists keeps the branches it was created with.</p>
 <div class="table-wrap"><table>
   <thead><tr><th>Environment variable</th><th>Effect</th></tr></thead>
   <tbody>
@@ -477,11 +487,12 @@ check = true       # daily check for a new release</code></pre></div>
     <tr><td><code>bitgit status [&lt;task&gt;]</code></td><td>Lists tasks, stores and templates.</td></tr>
     <tr><td><code>bitgit status --metrics</code></td><td>Adds disk use, task start times, fetch counts and how often <code>done</code> was blocked.</td></tr>
     <tr><td><code>bitgit sync [&lt;project&gt;]</code></td><td>Refreshes every store and template of the project now.</td></tr>
-    <tr><td><code>bitgit gc</code></td><td>Incremental repacks, rebuilds of templates that need one, cleanup of directories left behind by interrupted commands.</td></tr>
+    <tr><td><code>bitgit gc</code></td><td>Incremental repacks, rebuilds of templates that need one, cleanup of directories left behind by interrupted commands and of partial packs left by killed fetches.</td></tr>
     <tr><td><code>bitgit doctor [--fix]</code></td><td>Checks the environment. <code>--fix</code> repairs paths and template settings that broke when the bitgit binary moved.</td></tr>
     <tr><td><code>bitgit upgrade [--check]</code></td><td>Looks up the latest release and upgrades the way bitgit was installed.</td></tr>
   </tbody>
 </table></div>
+<p>Every command that takes a task name (<code>run</code>, <code>done</code>, <code>status</code>) also accepts it as <code>--task &lt;task&gt;</code>; give one or the other, not both.</p>
 
 <div class="code"><pre class="console"><code>$ bitgit sync
 api: store fetched, template refreshed
@@ -507,14 +518,14 @@ skipped /Users/x/.bitgit/templates/.trash-V3THOLe1q51O: being deleted in the bac
 
 <h3 id="updates">Updates <a class="anchor" href="#updates" aria-label="Link to this section">#</a></h3>
 <p>At most once a day bitgit lists the <code>v*</code> tags of the public repository with <code>git ls-remote --tags</code>, in a background process that does not slow the command down. It sends nothing else, and a failed check waits for the next day. When a newer version exists, <code>run</code> and <code>done</code> add one line on stderr (at most once a day per version; stdout and <code>--json</code> do not change):</p>
-<div class="code"><pre class="text"><code>bitgit: 0.0.8 is available (you have 0.0.7); run: bitgit upgrade</code></pre></div>
+<div class="code"><pre class="text"><code>bitgit: 0.0.9 is available (you have 0.0.8); run: bitgit upgrade</code></pre></div>
 <p>The <code>update</code> line of <code>doctor</code> always shows the current state:</p>
-<div class="code"><pre class="text"><code>warn  update: 0.0.8 is available (you have 0.0.7)
+<div class="code"><pre class="text"><code>warn  update: 0.0.9 is available (you have 0.0.8)
       hint: bitgit upgrade</code></pre></div>
 <p><code>bitgit upgrade --check</code> only reports; <code>bitgit upgrade</code> prints the command and runs it:</p>
 <div class="code"><pre class="console"><code>$ bitgit upgrade --check
-current  0.0.7 (abc1234 2026-01-01)
-latest   0.0.8
+current  0.0.8 (abc1234 2026-01-01)
+latest   0.0.9
 install  source checkout /Users/x/src/bitgit (at abc12346d0a0, built from abc1234)
 upgrade  cargo install --locked --path /Users/x/src/bitgit</code></pre></div>
 <div class="table-wrap"><table>
@@ -526,7 +537,7 @@ upgrade  cargo install --locked --path /Users/x/src/bitgit</code></pre></div>
     <tr><td>A prebuilt package installed by hand</td><td>Nothing. It reports the new version; download its package the same way as before.</td></tr>
   </tbody>
 </table></div>
-<p>After upgrading it runs <code>bitgit doctor --fix</code> once, so the bitgit path recorded in existing task clones keeps working.</p>
+<p>After upgrading it runs <code>bitgit doctor --fix</code> once, so the bitgit path recorded in existing task clones keeps working. Before that it runs the bitgit you will use next with <code>--version</code>; if <code>cargo install</code> put the new one elsewhere (your bitgit is a copy in <code>~/.local/bin</code> or a build in <code>target/release</code>), it fails and says where the new one is.</p>
 <p>To turn the check and the notice off (<code>bitgit upgrade</code> still works by hand), set <code>BITGIT_NO_UPDATE_CHECK=1</code>, or put this in <code>~/.bitgit/config.toml</code>:</p>
 <div class="code"><pre class="toml"><code>[update]
 check = false</code></pre></div>
@@ -554,9 +565,9 @@ check = false</code></pre></div>
 <h2 id="agents">Use with AI agents <a class="anchor" href="#agents" aria-label="Link to this section">#</a></h2>
 
 <p>bitgit ships with an agent skill: <code>skills/bitgit/SKILL.md</code>, a short set of instructions in the Agent Skills format that Claude Code, Codex, GitHub Copilot, Cursor, OpenCode and Google Antigravity all read. With it installed, an agent working in any project that has a <code>.bitgit.toml</code> starts each task with <code>bitgit run</code> instead of <code>git worktree add</code> or a new clone, and finishes with <code>bitgit done</code>.</p>
-<p>Install it by linking the skill into the skills directory your agent reads. A Homebrew install keeps it in <code>$(brew --prefix)/share/bitgit/skills/bitgit</code>; prebuilt packages and the source tree have it in <code>skills/bitgit</code>:</p>
-<div class="code"><pre class="bash"><code>SKILL="$(brew --prefix)/share/bitgit/skills/bitgit"   # Homebrew; in a package or source checkout: SKILL="$PWD/skills/bitgit"
-for d in ~/.claude/skills ~/.agents/skills; do mkdir -p "$d" && ln -sfn "$SKILL" "$d/bitgit"; done   # keep only the directories your agents read</code></pre></div>
+<p>The binary carries a copy of the skill. Install it with <code>bitgit skill install</code>, which writes <code>&lt;dir&gt;/bitgit/SKILL.md</code> into each of <code>~/.claude/skills</code>, <code>~/.agents/skills</code> and <code>~/.gemini/config/skills</code> that exists, or into the directories you name with <code>--dir</code>. It never overwrites a <code>SKILL.md</code> bitgit did not write unless you add <code>--force</code>:</p>
+<div class="code"><pre class="bash"><code>bitgit skill install                           # into each directory of the table that exists
+bitgit skill install --dir ~/.copilot/skills   # or into the one you name (created if missing)</code></pre></div>
 <div class="table-wrap"><table>
   <thead><tr><th>Agent</th><th>Its own skills directory</th><th>Also reads</th></tr></thead>
   <tbody>
@@ -568,7 +579,7 @@ for d in ~/.claude/skills ~/.agents/skills; do mkdir -p "$d" && ln -sfn "$SKILL"
     <tr><td>Google Antigravity</td><td><code>~/.gemini/config/skills/</code></td><td>Gemini CLI: <code>~/.gemini/skills/</code>, <code>~/.agents/skills/</code></td></tr>
   </tbody>
 </table></div>
-<p>One link per directory is enough, and the link target is the same for all of them. Start a new agent session afterwards; most agents list what they found with <code>/skills</code>. If an agent does not pick up a linked skill, remove the link, copy the directory instead (<code>cp -R "$SKILL" ~/.agents/skills/</code>) and copy it again after upgrading bitgit.</p>
+<p><code>bitgit doctor</code> reports a copy that differs from the installed bitgit, and <code>bitgit upgrade</code> refreshes the copies in these three directories (after upgrading, rerun <code>skill install --dir</code> for any other). Alternatively, link the skill, which then follows its source; <code>skill install</code> leaves a link alone: <code>ln -sfn "$(brew --prefix)/share/bitgit/skills/bitgit" ~/.claude/skills/bitgit</code> (in a package or source checkout, <code>"$PWD/skills/bitgit"</code>). Start a new agent session afterwards; most agents list what they found with <code>/skills</code>. If an agent does not pick up a linked skill, remove the link and run <code>bitgit skill install --dir</code> for that directory instead.</p>
 <p>Use these user-level directories, not a project's own. bitgit keeps tasks in <code>&lt;project&gt;/.agents/</code>, where some agents also look for project skills (<code>.agents/skills/</code>). bitgit never takes over a directory there that it did not make: <code>bitgit run skills</code> stops with <code>… is not a bitgit task</code> and leaves <code>.agents/skills/</code> alone; give the task another name.</p>
 <p>An agent that has no skills can be pointed at the same file from its instructions file (<code>AGENTS.md</code> or the like) with one line: "In a project that has a <code>.bitgit.toml</code>, read <code>&lt;path&gt;/skills/bitgit/SKILL.md</code> and follow it."</p>
 <p>What the skill tells an agent to do:</p>
@@ -581,7 +592,7 @@ for d in ~/.claude/skills ~/.agents/skills; do mkdir -p "$d" && ln -sfn "$SKILL"
   <li>Never use <code>--discard</code> unless the user says to throw the work away, never force-push, never delete a task directory by hand, never edit <code>.bitgit.toml</code> unasked, and never run <code>bitgit upgrade</code> on its own.</li>
 </ul>
 <div class="note"><p><strong>Tip.</strong> Pull request bodies come only from the commit messages (<code>gh pr create --fill</code>). If your project needs a template or a sign-off line, tell the agent to add it after <code>done --pr</code> with <code>gh pr edit &lt;url&gt; --body …</code>, using the URL <code>done</code> printed.</p></div>
-<p>With <code>--pr --json</code>, <code>done</code> reports the result in a form an agent can read:</p>
+<p>With <code>--pr --json</code>, <code>done</code> reports the result in a form an agent can read (without <code>--pr</code>, <code>repos</code> is empty); a <code>skipped</code> repo also has <code>skip_reason</code> (<code>no commits ahead of base</code>, <code>detached HEAD</code> or <code>current branch is the protected &lt;name&gt;</code>):</p>
 <div class="code"><pre class="console"><code>$ bitgit done PROJ-93 --pr --json
 {
   "task": "PROJ-93",
@@ -622,7 +633,7 @@ git switch pr-&lt;n&gt;</code></pre></div></li>
   <li>Task clones come without dependency environments (<code>.venv</code>, <code>node_modules</code>, build output) unless <code>setup</code> provides them. Install them the repo's usual way.</li>
   <li><code>git remote get-url origin</code> returns the local store path; the GitHub URL is <code>git remote get-url --push origin</code>. Do not add remotes named <code>upstream</code> or <code>github</code>: they make <code>gh pr create --fill</code> and <code>done --pr</code> fail.</li>
   <li><code>git fetch</code> can lag by up to 30 seconds. <code>run --fresh</code> applies only to new tasks or newly added repos; to refresh a task that exists, use <code>bitgit sync</code>.</li>
-  <li><code>--pr</code> supports github.com only, not GitHub Enterprise. It sets no draft, reviewers or labels; title and body come from the commits.</li>
+  <li><code>--pr</code> supports github.com and GitHub Enterprise hosts <code>gh</code> is logged in to (<code>gh auth login --hostname &lt;host&gt;</code>); a host with a port in the URL is not supported. It sets no draft, reviewers or labels; title and body come from the commits.</li>
   <li>macOS and Linux only.</li>
 </ul>
 

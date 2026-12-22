@@ -257,10 +257,18 @@ impl Store {
             Git::new(dir).args(["update-ref", "-d", seed_ref]).run()?;
         }
 
+        self.set_head(dir, origin.url, limit)?;
+        keep_largest_pack(dir)?;
+        write_mark(dir, FETCH_MARK, started)?;
+        Ok(())
+    }
+
+    /// Points the HEAD of the Store at `dir` to the remote's default branch.
+    fn set_head(&self, dir: &Path, url: &str, limit: Duration) -> Result<()> {
         let branch = remote_default_branch(dir, limit).map_err(|e| {
             Error::new(
-                format!("cannot read the default branch of {}", origin.url),
-                format!("git ls-remote --symref {} HEAD", origin.url),
+                format!("cannot read the default branch of {url}"),
+                format!("git ls-remote --symref {url} HEAD"),
             )
             .with_detail(e)
         })?;
@@ -275,9 +283,27 @@ impl Store {
             ));
         }
         Git::new(dir).args(["symbolic-ref", "HEAD", &head]).run()?;
-        keep_largest_pack(dir)?;
-        write_mark(dir, FETCH_MARK, started)?;
         Ok(())
+    }
+
+    /// After a fetch: follows the remote's default branch when HEAD no longer
+    /// resolves (renamed upstream and pruned) or `force`, i.e. `sync` and
+    /// `--fresh` (a changed default whose old branch stays). Only warns:
+    /// the fetched data is good either way.
+    fn follow_head(&self, force: bool, limit: Duration) {
+        let resolves = || {
+            Git::new(&self.path)
+                .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+                .succeeds()
+                .unwrap_or(false)
+        };
+        if !force && resolves() {
+            return;
+        }
+        let res = self.set_head(&self.path, self.id.as_str(), limit);
+        if let Err(e) = res {
+            diag::warn(format!("{}; HEAD of {} not updated", e.reason, self.id));
+        }
     }
 
     /// Makes the Store fresh enough: no network within the TTL, else one
@@ -332,6 +358,7 @@ impl Store {
         }
         match fetched {
             Ok(()) => {
+                self.follow_head(opts.force, opts.fetch_timeout);
                 write_mark(&self.path, FETCH_MARK, started)?;
                 if let Err(e) = repack_if_loose(&self.path, LOOSE_LIMIT) {
                     diag::warn(format!("cannot repack {}: {}", self.id, e.reason));

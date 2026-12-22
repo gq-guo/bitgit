@@ -3,8 +3,10 @@
 #
 #   scripts/release/version.sh [tag]
 #
-# With a tag (as pushed, e.g. v1.2.3) it first checks the tag is vX.Y.Z and
-# names exactly that version; otherwise it fails and prints nothing to stdout.
+# With a tag (e.g. v1.2.3, the version to release) it first checks the tag is
+# vX.Y.Z and names exactly that version, and that every file quoting the
+# version agrees (check-version.sh); otherwise it fails and prints nothing to
+# stdout.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -27,5 +29,6 @@ if (($# > 0)); then
     echo "error: tag $tag does not match Cargo.toml version $version" >&2
     exit 1
   fi
+  scripts/release/check-version.sh >&2
 fi
 echo "$version"

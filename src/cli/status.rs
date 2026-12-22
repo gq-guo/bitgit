@@ -12,7 +12,7 @@ use serde::Serialize;
 use super::common;
 use crate::config::projects;
 use crate::diag::redact;
-use crate::error::{HintExt, Result};
+use crate::error::{Error, HintExt, Result};
 use crate::gitx::Git;
 use crate::manifest::{self, RepoState, TaskManifest};
 use crate::metrics::{self, Kind, RunPath};
@@ -50,6 +50,16 @@ struct Status {
 struct ProjectStatus {
     root: PathBuf,
     tasks: Vec<TaskStatus>,
+    /// Tasks whose manifest cannot be read: their clones are still on disk.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unreadable: Vec<Unreadable>,
+}
+
+#[derive(Debug, Serialize)]
+struct Unreadable {
+    task: String,
+    manifest: PathBuf,
+    error: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -116,17 +126,40 @@ pub fn run(args: Args) -> Result<()> {
         metrics,
         projects: roots
             .into_iter()
-            .map(|root| ProjectStatus {
-                tasks: tasks(&root, only),
-                root,
+            .map(|root| {
+                let (tasks, unreadable) = tasks(&root, only);
+                ProjectStatus {
+                    tasks,
+                    unreadable,
+                    root,
+                }
             })
-            .filter(|p| only.is_none() || !p.tasks.is_empty())
+            .filter(|p| only.is_none() || !p.tasks.is_empty() || !p.unreadable.is_empty())
             .collect(),
         stores: stores(&paths),
         templates: templates(&paths),
     };
     let status = match only {
-        Some(_) => only_task(status),
+        Some(t) => {
+            let found = status.projects.iter().flat_map(|p| &p.tasks).next();
+            let bad = status.projects.iter().flat_map(|p| &p.unreadable).next();
+            match (found, bad) {
+                (Some(_), _) => only_task(status),
+                (None, Some(u)) => {
+                    return Err(Error::new(
+                        format!("task {t}: manifest is unreadable"),
+                        "bitgit doctor",
+                    )
+                    .with_detail(&u.error));
+                }
+                (None, None) => {
+                    return Err(Error::new(
+                        format!("no task {t}"),
+                        "bitgit status (lists every task)",
+                    ));
+                }
+            }
+        }
         None => status,
     };
     if args.json {
@@ -160,14 +193,38 @@ fn only_task(mut s: Status) -> Status {
     s
 }
 
-fn tasks(root: &Path, only: Option<&str>) -> Vec<TaskStatus> {
+/// The tasks of a project, and those whose manifest exists but cannot be
+/// read. A directory without a manifest is left to `doctor` (`run` may be
+/// creating it).
+fn tasks(root: &Path, only: Option<&str>) -> (Vec<TaskStatus>, Vec<Unreadable>) {
     let Ok(entries) = std::fs::read_dir(root.join(manifest::AGENTS_DIR)) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
+    let mut bad = Vec::new();
     let mut out: Vec<TaskStatus> = entries
         .flatten()
         .filter(|e| only.is_none_or(|t| e.file_name() == t))
-        .filter_map(|e| TaskManifest::load(&e.path().join(manifest::FILE_NAME)).ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| manifest::TaskId::parse(&e.file_name().to_string_lossy()).is_ok())
+        .filter_map(|e| {
+            let path = e.path().join(manifest::FILE_NAME);
+            match TaskManifest::load(&path) {
+                Ok(m) => Some(m),
+                Err(manifest::ManifestError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    None
+                }
+                Err(err) => {
+                    bad.push(Unreadable {
+                        task: e.file_name().to_string_lossy().into_owned(),
+                        manifest: path,
+                        error: err.to_string(),
+                    });
+                    None
+                }
+            }
+        })
         .map(|m| TaskStatus {
             cwd: root.join(manifest::AGENTS_DIR).join(m.task.as_str()),
             task: m.task.to_string(),
@@ -193,7 +250,8 @@ fn tasks(root: &Path, only: Option<&str>) -> Vec<TaskStatus> {
         })
         .collect();
     out.sort_by(|a, b| a.task.cmp(&b.task));
-    out
+    bad.sort_by(|a, b| a.task.cmp(&b.task));
+    (out, bad)
 }
 
 /// Directory entries of `dir` that are not staging / trash leftovers.
@@ -254,11 +312,15 @@ fn rfc3339(t: SystemTime) -> String {
 }
 
 fn print_human(s: &Status) {
-    if s.projects.iter().all(|p| p.tasks.is_empty()) {
+    let empty = |p: &ProjectStatus| p.tasks.is_empty() && p.unreadable.is_empty();
+    if s.projects.iter().all(empty) {
         println!("no tasks");
     }
-    for p in s.projects.iter().filter(|p| !p.tasks.is_empty()) {
+    for p in s.projects.iter().filter(|p| !empty(p)) {
         println!("{}", p.root.display());
+        for u in &p.unreadable {
+            println!("  {}  unreadable  {}", u.task, u.manifest.display());
+        }
         for t in &p.tasks {
             println!("  {}  {}  {}", t.task, state_word(t.state), t.cwd.display());
             for r in &t.repos {
@@ -460,7 +522,7 @@ fn metrics(paths: &Paths) -> Result<Metrics> {
         by_repo.entry(id).or_default().disk.template_bytes += bytes;
     }
     for root in projects::list(paths)? {
-        for t in tasks(&root, None) {
+        for t in tasks(&root, None).0 {
             for r in t.repos.iter().filter(|r| r.path.exists()) {
                 let bytes = metrics::dir_bytes(&r.path, &mut seen);
                 let disk = &mut by_repo.entry(r.id.to_string()).or_default().disk;

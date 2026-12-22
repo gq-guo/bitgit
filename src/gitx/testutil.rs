@@ -12,8 +12,10 @@
 //! let home = remote.root().join("bitgit-home"); // sibling dir on the same volume
 //! ```
 
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::{Mutex, Once, PoisonError};
 
 use tempfile::TempDir;
 
@@ -54,6 +56,12 @@ pub fn isolate() {
             "GIT_SSH",
             "GIT_SSH_COMMAND",
             "BITGIT_SSH_MUX",
+            // doctor runs `gh auth status`: a machine's real gh then finds no login and asks no server.
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+            "GH_CONFIG_DIR",
         ];
         // SAFETY: runs once, and every test that starts processes calls this
         // first, so no other thread reads the environment concurrently.
@@ -124,22 +132,35 @@ impl TestRemote {
 
     /// Like [`TestRemote::new`], with the bare repo's HEAD on `branch`.
     pub fn with_default_branch(branch: &str) -> Self {
-        let dir = TestDir::new();
-        let bare = dir.path().join("remote.git");
-        let work = dir.path().join("work");
-        let root = dir.path();
+        let remote = TestRemote::from_dir(TestDir::new());
+        remote_snapshot(branch).write_to(remote.root());
+        remote
+    }
+
+    /// Builds the remote with git.
+    fn build(branch: &str) -> Self {
+        let remote = TestRemote::from_dir(TestDir::new());
+        let root = remote.root();
         git(
             root,
             &["init", "--quiet", "--bare", "-b", branch, "remote.git"],
         );
         git(root, &["init", "--quiet", "-b", branch, "work"]);
-        let remote = TestRemote { dir, bare, work };
         git(&remote.work, &["remote", "add", "origin", &remote.url()]);
         remote.write("README.md", "test remote\n");
         git(&remote.work, &["add", "-A"]);
         git(&remote.work, &["commit", "--quiet", "-m", "init"]);
         git(&remote.work, &["push", "--quiet", "-u", "origin", branch]);
         remote
+    }
+
+    /// A remote whose `remote.git` and `work/` the caller puts in `dir`.
+    pub fn from_dir(dir: TestDir) -> Self {
+        TestRemote {
+            bare: dir.path().join("remote.git"),
+            work: dir.path().join("work"),
+            dir,
+        }
     }
 
     /// Temp root holding `remote.git` and `work/`; create sibling dirs here
@@ -216,6 +237,91 @@ impl TestRemote {
     }
 }
 
+/// What [`TestRemote::with_default_branch`] writes, built once per branch
+/// name and test process.
+fn remote_snapshot(branch: &str) -> &'static Snapshot {
+    static CACHE: Mutex<BTreeMap<String, &'static Snapshot>> = Mutex::new(BTreeMap::new());
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.entry(branch.to_owned()).or_insert_with(|| {
+        let remote = TestRemote::build(branch);
+        Box::leak(Box::new(Snapshot::of(remote.root())))
+    })
+}
+
+/// A directory tree kept in memory, to write out copies of repositories that
+/// were built once: building a repository starts git processes, writing a
+/// copy starts none.
+pub struct Snapshot {
+    root: String,
+    /// Path relative to the root, parents first; `None` is a directory.
+    entries: Vec<(PathBuf, Option<Vec<u8>>)>,
+}
+
+impl Snapshot {
+    /// Everything under `root` except git's sample hooks (`hooks/` is kept empty).
+    pub fn of(root: &Path) -> Snapshot {
+        let mut entries = Vec::new();
+        read_tree(root, root, &mut entries);
+        Snapshot {
+            root: root.to_str().expect("UTF-8 temp path").to_owned(),
+            entries,
+        }
+    }
+
+    /// Writes the tree into `dir`, with every path to the old root in a text
+    /// file (remote URLs, `FETCH_HEAD`) pointing at `dir` instead.
+    pub fn write_to(&self, dir: &Path) {
+        let new_root = dir.to_str().expect("UTF-8 temp path");
+        for (rel, content) in &self.entries {
+            let path = dir.join(rel);
+            let Some(c) = content else {
+                std::fs::create_dir(&path).expect("create dir");
+                continue;
+            };
+            let text = std::str::from_utf8(c).ok();
+            let mut c = match text {
+                Some(t) if t.contains(&self.root) => t.replace(&self.root, new_root).into_bytes(),
+                _ => c.clone(),
+            };
+            if rel.file_name() == Some("config".as_ref())
+                && text.is_some_and(|t| t.starts_with("[core]"))
+            {
+                // Auto maintenance is one more process per commit and fetch.
+                c.extend_from_slice(b"[maintenance]\n\tauto = false\n");
+            }
+            std::fs::write(&path, c).expect("write file");
+        }
+    }
+}
+
+fn read_tree(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, Option<Vec<u8>>)>) {
+    for entry in std::fs::read_dir(dir).expect("read dir") {
+        let path = entry.expect("read dir entry").path();
+        let rel = path.strip_prefix(root).unwrap().to_owned();
+        if rel.ends_with("hooks") {
+            out.push((rel, None));
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&path).expect("stat");
+        // Copies are plain files and directories: no links, no exec bits.
+        assert!(
+            !meta.file_type().is_symlink(),
+            "symlink in snapshot: {rel:?}"
+        );
+        if meta.is_dir() {
+            out.push((rel, None));
+            read_tree(root, &path, out);
+        } else {
+            assert_eq!(
+                meta.permissions().mode() & 0o111,
+                0,
+                "executable in snapshot: {rel:?}"
+            );
+            out.push((rel, Some(std::fs::read(&path).expect("read file"))));
+        }
+    }
+}
+
 impl Default for TestRemote {
     fn default() -> Self {
         TestRemote::new()
@@ -249,6 +355,17 @@ mod tests {
             &["for-each-ref", "--format=%(refname)", "refs/heads"],
         );
         assert_eq!(heads, "refs/heads/main");
+    }
+
+    #[test]
+    fn copies_of_the_cached_remote_are_independent() {
+        let (a, b) = (TestRemote::new(), TestRemote::new());
+        assert_eq!(git(a.work(), &["remote", "get-url", "origin"]), a.url());
+        assert_eq!(git(b.work(), &["config", "maintenance.auto"]), "false");
+        assert_eq!(git(a.work(), &["status", "--porcelain"]), "");
+        b.commit("x.txt", "x\n");
+        assert_ne!(a.sha("main"), b.sha("main"));
+        assert_eq!(git(a.work(), &["rev-parse", "HEAD"]), a.sha("main"));
     }
 
     #[test]

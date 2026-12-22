@@ -391,7 +391,8 @@ fn checkout_default(dir: &Path, store: &Path) -> Result<()> {
         .args(["symbolic-ref", "refs/remotes/origin/HEAD", &tracking])
         .run()?;
     Git::new(dir)
-        .args(["checkout", "--quiet", "--detach", &tracking])
+        // --force: `setup` may have edited tracked files (a lockfile); it runs again next.
+        .args(["checkout", "--quiet", "--force", "--detach", &tracking])
         .run()?;
     Ok(())
 }
@@ -415,7 +416,10 @@ fn run_setup(dir: &Path, cfg: &CloneConfig) -> Result<()> {
     let Some(cmd) = &cfg.setup else {
         return Ok(());
     };
-    let out = Command::new("sh")
+    let mut sh = Command::new("sh");
+    // Its git calls must reach `dir`, not a repository bitgit was run from.
+    crate::gitx::clear_repo_env(&mut sh);
+    let out = sh
         .arg("-c")
         .arg(cmd)
         .current_dir(dir)

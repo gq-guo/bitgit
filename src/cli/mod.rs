@@ -16,6 +16,7 @@ mod gc;
 mod init;
 mod rm_trash;
 mod run;
+mod skill;
 mod status;
 mod sync;
 mod upgrade;
@@ -46,10 +47,12 @@ pub enum Command {
     Sync(sync::Args),
     /// Maintenance: incremental repack, template rebuild, leftover cleanup
     Gc(gc::Args),
-    /// Check git, filesystem, volumes, uploadpack paths, template config, leftovers and gh
+    /// Check git, filesystem, volumes, uploadpack paths, template config, leftovers, gh and the agent skill
     Doctor(doctor::Args),
     /// Check for a newer release and upgrade the way bitgit was installed
     Upgrade(upgrade::Args),
+    /// Install the bundled agent skill into agents' skills directories
+    Skill(skill::Args),
     /// Internal: invoked by git as remote.origin.uploadpack
     UploadPack(upload_pack::Args),
     /// Internal: deletes the directory `done` moved to trash, in the background
@@ -66,6 +69,17 @@ pub enum Command {
 /// Internal commands never do either.
 pub fn dispatch(cli: Cli) -> Result<()> {
     let notify = matches!(cli.command, Command::Run(_) | Command::Done(_));
+    // With --json a failure still prints one object on stdout: the command's
+    // partial result (or the task it was given) plus `error`.
+    let json_base = match &cli.command {
+        Command::Run(a) if a.json => Some(serde_json::json!({"task": a.task.get()})),
+        Command::Done(a) if a.json => Some(serde_json::json!({"task": a.task.get()})),
+        Command::Sync(a) if a.json => Some(serde_json::json!({})),
+        Command::Status(a) if a.json => {
+            Some(serde_json::json!({"task": a.id.as_ref().or(a.task.as_ref())}))
+        }
+        _ => None,
+    };
     // upload-pack takes its home from the Store path instead.
     if !matches!(cli.command, Command::UploadPack(_))
         && let Ok(paths) = crate::paths::Paths::from_env()
@@ -80,6 +94,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Command::Sync(a) => sync::run(a),
         Command::Gc(a) => gc::run(a),
         Command::Doctor(a) => doctor::run(a),
+        Command::Skill(a) => skill::run(a),
         Command::Upgrade(a) => return upgrade::run(a),
         Command::UploadPack(a) => return upload_pack::run(a),
         Command::RmTrash(a) => return rm_trash::run(a),
@@ -96,6 +111,11 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             crate::diag::info(msg);
         }
         update::spawn_check_if_due(&paths);
+    }
+    if let (Err(e), Some(base)) = (&result, json_base)
+        && let Ok(out) = serde_json::to_string_pretty(&e.json_object(base))
+    {
+        println!("{out}");
     }
     result
 }

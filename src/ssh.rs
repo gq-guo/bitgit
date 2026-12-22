@@ -8,7 +8,7 @@
 //! calls of the next minute. Nothing is added when the user chose their own
 //! ssh (`core.sshCommand`, `GIT_SSH`, `GIT_SSH_COMMAND`) or set
 //! `BITGIT_SSH_MUX=0`. Reuse alone is left out when the socket path would
-//! not fit a unix socket address. The user's `~/.ssh/config` and keys are
+//! not fit a unix socket address or contains a `"`. The user's `~/.ssh/config` and keys are
 //! neither read nor changed.
 
 use std::os::unix::fs::DirBuilderExt;
@@ -59,8 +59,7 @@ pub fn command(dir: Option<&Path>) -> Option<String> {
         return None;
     }
     let mut cmd = String::from("ssh -o BatchMode=yes");
-    if let Some(dir) = socket_dir(home) {
-        let path = format!("ControlPath={}/%C", dir.replace('%', "%%"));
+    if let Some(path) = socket_dir(home).as_deref().and_then(control_path) {
         cmd.push_str(" -o ControlMaster=auto -o ");
         cmd.push_str(&quote(&path));
         cmd.push_str(" -o ControlPersist=60s");
@@ -81,6 +80,21 @@ fn socket_dir(home: &Path) -> Option<String> {
         .create(&dir)
         .ok()?;
     Some(s.to_owned())
+}
+
+/// The `ControlPath` option for sockets in `dir`, as ssh splits an `-o`
+/// value again: double-quoted around whitespace or `'`; `None` (no reuse)
+/// for a `"`, which ssh cannot take inside quotes.
+fn control_path(dir: &str) -> Option<String> {
+    if dir.contains('"') {
+        return None;
+    }
+    let path = format!("{}/%C", dir.replace('%', "%%"));
+    Some(if path.contains(|c: char| c.is_whitespace() || c == '\'') {
+        format!("ControlPath=\"{path}\"")
+    } else {
+        format!("ControlPath={path}")
+    })
 }
 
 fn fits(dir: &str) -> bool {
@@ -120,6 +134,28 @@ mod tests {
     #[test]
     fn quoting_survives_the_shell() {
         assert_eq!(quote("a b'c"), r"'a b'\''c'");
+    }
+
+    #[test]
+    fn control_path_survives_ssh_splitting() {
+        assert_eq!(control_path("/h/ssh").unwrap(), "ControlPath=/h/ssh/%C");
+        assert_eq!(control_path("/a%b").unwrap(), "ControlPath=/a%%b/%C");
+        assert_eq!(control_path("/x\"y"), None);
+        // ssh -G prints the parsed config and connects nowhere.
+        for dir in ["/My Disk/ssh", "/o'n/ssh", "/t\tab/ssh", "/plain/ssh"] {
+            let opt = control_path(dir).unwrap();
+            let out = std::process::Command::new("ssh")
+                .args(["-F", "/dev/null", "-G", "-o", &opt, "localhost"])
+                .output()
+                .unwrap();
+            let config = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                config
+                    .lines()
+                    .any(|l| l.starts_with(&format!("controlpath {dir}/"))),
+                "{opt}: {out:?}"
+            );
+        }
     }
 
     #[test]

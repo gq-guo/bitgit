@@ -4,24 +4,41 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use bitgit::gitx::Git;
-use bitgit::gitx::testutil::{TestRemote, git};
+use bitgit::gitx::testutil::{Snapshot, TestDir, TestRemote, git};
 use bitgit::safety::{self, Operation, SafetyError};
 
 const BRANCH: &str = "agent/t1";
+/// Pushes go to a local remote: never near any limit.
+const LIMIT: Duration = Duration::from_secs(600);
 
 struct Fixture {
     remote: TestRemote,
     clone: PathBuf,
 }
 
+/// One [`Fixture`] built with git: about 20 processes, a copy none.
+fn snapshot() -> &'static Snapshot {
+    static SNAPSHOT: OnceLock<Snapshot> = OnceLock::new();
+    SNAPSHOT.get_or_init(|| Snapshot::of(Fixture::with(|_| {}).remote.root()))
+}
+
 impl Fixture {
     fn new() -> Self {
-        Self::with(|_| {})
+        let dir = TestDir::new();
+        snapshot().write_to(dir.path());
+        let clone = dir.path().join("clone");
+        Fixture {
+            remote: TestRemote::from_dir(dir),
+            clone,
+        }
     }
 
-    /// `before_store` runs on the remote before the Store is cloned.
+    /// Built with git. `before_store` runs on the remote before the Store is
+    /// cloned.
     fn with(before_store: impl FnOnce(&TestRemote)) -> Self {
         let remote = TestRemote::new();
         before_store(&remote);
@@ -56,7 +73,7 @@ impl Fixture {
     }
 
     fn push(&self) {
-        safety::push(&self.clone, BRANCH).unwrap();
+        safety::push(&self.clone, BRANCH, LIMIT).unwrap();
     }
 
     fn check(&self) -> safety::Report {
@@ -424,7 +441,8 @@ fn unreachable_remote_keeps_commits_unpushed() {
     let r = f.check();
     assert!(!r.safe);
     assert_eq!(r.unreachable.len(), 1, "{r:#?}");
-    assert!(r.unreachable[0].contains("missing.git"), "{r:#?}");
+    assert!(r.unreachable[0].url.contains("missing.git"), "{r:#?}");
+    assert!(!r.unreachable[0].error.is_empty(), "{r:#?}");
     assert!(
         r.loss_summary().contains("could not ask"),
         "{}",
@@ -514,7 +532,7 @@ fn rejected_push_returns_stderr() {
     f.push();
     f.git(&["reset", "--quiet", "--hard", "HEAD~1"]);
     f.commit("b.txt", "b", "diverged");
-    match safety::push(&f.clone, BRANCH) {
+    match safety::push(&f.clone, BRANCH, LIMIT) {
         Err(SafetyError::Push { stderr, branch, .. }) => {
             assert_eq!(branch, BRANCH);
             assert!(stderr.contains("rejected"), "{stderr}");
@@ -522,6 +540,28 @@ fn rejected_push_returns_stderr() {
         other => panic!("expected Push error, got {other:?}"),
     }
     assert_eq!(f.remote.sha(BRANCH), pushed, "remote must be untouched");
+}
+
+#[test]
+fn push_that_hangs_is_killed_and_fails() {
+    let f = Fixture::new();
+    f.commit("a.txt", "a", "first");
+    f.git(&["config", "protocol.ext.allow", "always"]);
+    f.git(&[
+        "remote",
+        "set-url",
+        "--push",
+        "origin",
+        "ext::sh -c sleep% 30",
+    ]);
+    let start = Instant::now();
+    match safety::push(&f.clone, BRANCH, Duration::from_millis(300)) {
+        Err(SafetyError::Push { stderr, .. }) => {
+            assert!(stderr.contains("killed after"), "{stderr}")
+        }
+        other => panic!("expected Push error, got {other:?}"),
+    }
+    assert!(start.elapsed() < Duration::from_secs(10));
 }
 
 #[test]
@@ -721,4 +761,57 @@ fn branch_tracking_a_local_branch_is_not_excused() {
     let r = f.check();
     assert!(!r.safe);
     assert!(!r.unpushed.is_empty());
+}
+
+#[test]
+fn directory_inside_another_repository_is_not_checked_as_it() {
+    // A clone whose .git is gone: git would find the enclosing repository.
+    let f = Fixture::new();
+    let nested = f.clone.join("nested");
+    fs::create_dir(&nested).unwrap();
+    match safety::check(&nested) {
+        Err(e @ SafetyError::NotOwnRepo(_)) => {
+            assert!(e.to_string().contains("nested"), "{e}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(f.check().safe);
+}
+
+#[test]
+fn signed_commits_with_show_signature_still_parse() {
+    let f = Fixture::new();
+    f.push();
+    // A throwaway ssh key: `log.showSignature` prints nothing for unsigned commits.
+    let key = f.remote.root().join("sign-key");
+    let out = std::process::Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    for (k, v) in [
+        ("gpg.format", "ssh"),
+        ("user.signingKey", key.to_str().unwrap()),
+        ("commit.gpgSign", "true"),
+        ("log.showSignature", "true"),
+    ] {
+        f.git(&["config", k, v]);
+    }
+    f.git(&["checkout", "--quiet", "--detach"]);
+    let left = f.commit("d.txt", "d", "detached work");
+    f.git(&["switch", "--quiet", BRANCH]);
+    let sha = f.commit("a.txt", "a", "add a");
+    // The setting is live (plain git, not bitgit's): a signature line comes first.
+    let out = std::process::Command::new("git")
+        .args(["log", "-1", "--format=>%s"])
+        .current_dir(&f.clone)
+        .output()
+        .unwrap();
+    assert!(!out.stdout.starts_with(b">"), "{out:?}");
+    let r = f.check();
+    assert_eq!(r.unpushed.len(), 2, "{r:#?}");
+    let commits: Vec<_> = r.unpushed.iter().map(|u| &u.commits[0]).collect();
+    assert!(commits.iter().any(|c| c.sha == sha && c.subject == "add a"));
+    assert!(commits.iter().any(|c| c.sha == left));
 }

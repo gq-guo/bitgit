@@ -287,6 +287,8 @@ fn leftovers_are_removed_and_missing_projects_unregistered() {
     };
 
     let task_tmp = mkdir(&proj.join(".agents/T-1/api.tmp"));
+    // An agent's own directory, not the staging of a repo.
+    let scratch = mkdir(&proj.join(".agents/T-1/scratch.tmp"));
     let task_trash = mkdir(&proj.join(".agents/.trash-abc/ro"));
     std::fs::set_permissions(&task_trash, std::fs::Permissions::from_mode(0o555)).unwrap();
     // A variant no project uses: gc's rebuild of the real template would
@@ -327,6 +329,8 @@ fn leftovers_are_removed_and_missing_projects_unregistered() {
         assert!(!p.exists(), "{} still exists", p.display());
     }
     assert!(new_temp.exists());
+    assert!(scratch.join("f").exists(), "{v}");
+    assert!(!v.to_string().contains("scratch.tmp"), "{v}");
     assert!(
         v["skipped"]
             .as_array()
@@ -339,6 +343,17 @@ fn leftovers_are_removed_and_missing_projects_unregistered() {
     assert_eq!(paths_in(&v["pruned_projects"]), [gone]);
     assert_eq!(projects::list(&paths).unwrap(), std::slice::from_ref(&proj));
     fsck(&clone);
+
+    // Unreadable manifest: no repo list, so even `api.tmp` may be a clone.
+    let task = Task::new(&paths, &proj, TaskId::parse("T-1").unwrap());
+    let manifest = std::fs::read(task.manifest_path()).unwrap();
+    std::fs::write(task.manifest_path(), "not a manifest {").unwrap();
+    let kept = mkdir(&task_tmp);
+    let (code, v, err) = env.json(&proj, &["gc", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(kept.join("f").exists(), "{v}");
+    assert!(scratch.join("f").exists(), "{v}");
+    std::fs::write(task.manifest_path(), manifest).unwrap();
 }
 
 #[test]
@@ -524,6 +539,34 @@ fn template_being_built_is_left_alone() {
 }
 
 #[test]
+fn partial_packs_of_killed_fetches_are_removed() {
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let proj = project(&remote.root().join("proj"), &[("api", &remote.url())], None);
+    env.run(&proj, "T-1");
+    let pack_dir = env.store(&remote).join("objects/pack");
+    let planted = ["tmp_pack_abc", "tmp_idx_abc", "tmp_rev_abc"];
+    for (i, name) in planted.iter().enumerate() {
+        std::fs::write(pack_dir.join(name), vec![0u8; 100 * (i + 1)]).unwrap();
+    }
+
+    let repo = gc_repo(&env, &proj);
+    assert_eq!(repo["tmp_pack_bytes"], 600, "{repo}");
+    for name in planted {
+        assert!(!pack_dir.join(name).exists(), "{name} left behind");
+    }
+    fsck(&env.store(&remote));
+
+    std::fs::write(pack_dir.join("tmp_pack_def"), [0u8; 10]).unwrap();
+    let human = env.ok(&proj, &["gc"]);
+    assert!(
+        human.contains("removed 10 bytes of partial packs"),
+        "{human}"
+    );
+    assert_eq!(gc_repo(&env, &proj)["tmp_pack_bytes"], 0);
+}
+
+#[test]
 fn one_failing_repo_does_not_stop_the_others() {
     let good = TestRemote::new();
     let bad = TestRemote::new();
@@ -541,6 +584,10 @@ fn one_failing_repo_does_not_stop_the_others() {
     let bad_id = support::id(&bad).to_string();
     assert!(err.lines().next().unwrap().contains("gc failed"), "{err}");
     assert!(err.contains(&bad_id), "{err}");
+    // Each failure keeps its own hint, not only its reason.
+    assert!(err.contains("not a git repository"), "{err}");
+    assert!(err.contains(&format!("{bad_id}: ")), "{err}");
+    assert!(err.contains("\n  hint: "), "{err}");
     let repos = v["repos"].as_array().unwrap();
     let find = |id: &str| repos.iter().find(|r| r["id"] == id).unwrap();
     assert!(find(&bad_id)["error"].is_string(), "{v}");

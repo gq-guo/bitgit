@@ -19,6 +19,35 @@ use std::time::{Duration, Instant};
 #[doc(hidden)]
 pub mod testutil;
 
+/// What `git rev-parse --local-env-vars` lists, minus `GIT_CONFIG_PARAMETERS`
+/// and `GIT_CONFIG_COUNT` (the user's `-c` settings, e.g. `url.*.insteadOf`),
+/// plus `GIT_NAMESPACE` and `GIT_INTERNAL_SUPER_PREFIX`.
+pub(crate) const REPO_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_CONFIG",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_INTERNAL_SUPER_PREFIX",
+];
+
+/// Drops repository variables inherited from a hook or a bare-repo setup:
+/// `GIT_DIR` beats `-C`, so they would point git at the user's repository.
+pub(crate) fn clear_repo_env(cmd: &mut Command) {
+    for k in REPO_ENV {
+        cmd.env_remove(k);
+    }
+}
+
 /// Builder for one `git` invocation.
 #[derive(Debug)]
 pub struct Git {
@@ -71,10 +100,13 @@ impl Git {
     }
 
     fn wrap(mut cmd: Command) -> Self {
+        clear_repo_env(&mut cmd);
         // bitgit's own git calls never use the user's fsmonitor: each one
         // would wait ~1s for a daemon to start in a Store, template, `.tmp`
         // or task clone. Not persisted anywhere.
         cmd.args(["-c", "core.fsmonitor=false"]);
+        // Signature lines would break every parser of `git log` output.
+        cmd.args(["-c", "log.showSignature=false"]);
         cmd.stdin(Stdio::null());
         Git {
             cmd,
@@ -367,6 +399,51 @@ mod tests {
     }
 
     #[test]
+    fn inherited_repo_env_is_dropped() {
+        let remote = TestRemote::new();
+        let cmd = Git::new(remote.work()).into_command();
+        let envs: Vec<_> = cmd.get_envs().collect();
+        for k in REPO_ENV {
+            assert!(envs.contains(&(OsStr::new(k), None)), "{k} kept");
+        }
+        // A later `env` (safety::status's GIT_INDEX_FILE) still wins.
+        let cmd = Git::new(remote.work())
+            .env("GIT_INDEX_FILE", "/x")
+            .into_command();
+        assert!(
+            cmd.get_envs()
+                .any(|e| e == (OsStr::new("GIT_INDEX_FILE"), Some(OsStr::new("/x"))))
+        );
+        // GIT_DIR set for the child only, as an inherited one would be.
+        let other = TestRemote::new();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "gitx::tests::reads_own_dir_child", "--nocapture"])
+            .env("GIT_DIR", other.work().join(".git"))
+            .env("BITGIT_TEST_OWN_DIR", remote.work());
+        let out = cmd.output().unwrap();
+        let log = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && log.contains("1 passed"), "{log}");
+    }
+
+    /// Run only by `inherited_repo_env_is_dropped`, with `GIT_DIR` inherited.
+    #[test]
+    fn reads_own_dir_child() {
+        let Some(dir) = std::env::var_os("BITGIT_TEST_OWN_DIR") else {
+            return;
+        };
+        assert!(std::env::var_os("GIT_DIR").is_some());
+        let dir = Path::new(&dir);
+        let git_dir = Git::new(dir)
+            .args(["rev-parse", "--absolute-git-dir"])
+            .read()
+            .unwrap();
+        assert_eq!(
+            Path::new(&git_dir).canonicalize().unwrap(),
+            dir.join(".git").canonicalize().unwrap()
+        );
+    }
+
+    #[test]
     fn env_is_passed_through() {
         let remote = TestRemote::new();
         let name = Git::new(remote.work())
@@ -398,8 +475,9 @@ mod tests {
     fn timeout_kills_git_and_what_it_started() {
         let remote = TestRemote::new();
         let work = remote.work();
-        // A unique sleep to look for afterwards.
-        testutil::git(work, &["config", "alias.hang", "!sleep 2937 && :"]);
+        // Unique per test process, so parallel runs never see each other's sleep.
+        let hang = format!("sleep {}", 100_000 + std::process::id());
+        testutil::git(work, &["config", "alias.hang", &format!("!{hang} && :")]);
         let started = Instant::now();
         let err = Git::new(work)
             .timeout(Duration::from_millis(300))
@@ -418,7 +496,7 @@ mod tests {
             .unwrap();
         let left = String::from_utf8_lossy(&ps.stdout)
             .lines()
-            .any(|l| l.trim() == "sleep 2937");
+            .any(|l| l.trim() == hang);
         assert!(!left, "the process git started is still running");
         // Within the limit nothing changes.
         let sha = Git::new(work)

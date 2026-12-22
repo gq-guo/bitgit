@@ -3,8 +3,8 @@
 //! Every clone is built completely in `<dest>.tmp` (copy or clone, local
 //! fetch, checkout of the task branch) and only then renamed to `<dest>`, so
 //! an interrupted `run` never leaves a complete-looking directory. Removal
-//! renames to a sibling `.trash-*` first; [`clean_residue`] removes
-//! what a crash left behind.
+//! renames to a sibling `.trash-*` first; `bitgit gc` removes what a
+//! crash left behind.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -133,8 +133,17 @@ fn build(
         template::configure(tmp, cfg)?;
         CloneMode::Hardlink
     };
+    // --force: drop the template's `setup` edits to tracked files; nobody else has touched `.tmp`.
     Git::new(tmp)
-        .args(["checkout", "--quiet", "--no-track", "-B", branch, base_sha])
+        .args([
+            "checkout",
+            "--quiet",
+            "--force",
+            "--no-track",
+            "-B",
+            branch,
+            base_sha,
+        ])
         .run()?;
     if track {
         // Config, not --track: origin/<branch> may be newer than base_sha.
@@ -147,6 +156,11 @@ fn build(
             .run()?;
     }
     template::delete_local_branches(tmp, Some(branch))?;
+    // The copied HEAD reflog names template commits a force push may have
+    // orphaned; `done` would report them as left behind by a checkout.
+    Git::new(tmp)
+        .args(["reflog", "expire", "--expire=all", "HEAD"])
+        .run()?;
     Ok(mode)
 }
 
@@ -409,31 +423,6 @@ fn make_dirs_writable(path: &Path) {
             make_dirs_writable(&entry.path());
         }
     }
-}
-
-/// Removes leftovers in `dir` from interrupted runs: `*.tmp` staging dirs
-/// and `.trash-*` dirs. Returns what was removed; a missing `dir` is empty.
-/// For `bitgit gc`: call it only when no `run` / `done` is active in `dir`,
-/// since an in-progress `.tmp` looks the same as a stale one.
-pub fn clean_residue(dir: &Path) -> Result<Vec<PathBuf>> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => Err(e).with_context(|| format!("cannot read {}", dir.display()))?,
-    };
-    let mut removed = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if (name.ends_with(".tmp") || name.starts_with(TRASH_PREFIX)) && entry.file_type()?.is_dir()
-        {
-            remove_tree(&entry.path())?;
-            removed.push(entry.path());
-        }
-    }
-    removed.sort();
-    Ok(removed)
 }
 
 #[cfg(test)]

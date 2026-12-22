@@ -262,6 +262,13 @@ mod tests {
         let tmp = TestDir::new();
         let paths = Paths::new(tmp.path().join("home"));
         let real = cow_supported(&paths, tmp.path(), false).unwrap();
+        // Same switch as tests/support's expect_cow: CI on APFS or btrfs must not see "no".
+        if std::env::var_os("BITGIT_TEST_EXPECT_COW").is_some_and(|v| v == "1") {
+            assert!(
+                real,
+                "BITGIT_TEST_EXPECT_COW=1 but the copy-on-write probe says no"
+            );
+        }
         let file = state_file(&paths);
         let mut state = read_state(&file);
         let key = device_of(tmp.path()).unwrap().to_string();

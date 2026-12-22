@@ -1,0 +1,4 @@
+[env]
+# Every test starts git processes; more threads than this can freeze a
+# laptop. Not forced: RUST_TEST_THREADS set by the caller wins.
+RUST_TEST_THREADS = "2"

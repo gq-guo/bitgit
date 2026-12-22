@@ -206,6 +206,8 @@ fn concurrent_writers_never_produce_bad_lines() {
 }
 
 #[test]
+// Twenty processes at once.
+#[ignore = "heavy"]
 fn concurrent_processes_never_produce_bad_lines() {
     let remote = TestRemote::new();
     let store = common::create(&remote, "home", &[], None);

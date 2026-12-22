@@ -96,8 +96,20 @@ impl Env {
     /// templates exist only then; otherwise tasks use `clone --local`.
     pub fn cow(&self) -> bool {
         std::fs::create_dir_all(&self.home).unwrap();
-        bitgit::fsprobe::cow_supported(&self.paths(), &self.home, false).unwrap()
+        expect_cow(bitgit::fsprobe::cow_supported(&self.paths(), &self.home, false).unwrap())
     }
+}
+
+/// Passes the probe's answer through; with `BITGIT_TEST_EXPECT_COW=1` a "no"
+/// fails the test, so a broken probe cannot turn copy-on-write tests into skips.
+pub fn expect_cow(cow: bool) -> bool {
+    if std::env::var_os("BITGIT_TEST_EXPECT_COW").is_some_and(|v| v == "1") {
+        assert!(
+            cow,
+            "BITGIT_TEST_EXPECT_COW=1 but the copy-on-write probe says no"
+        );
+    }
+    cow
 }
 
 pub fn id(remote: &TestRemote) -> RepoId {

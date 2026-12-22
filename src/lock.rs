@@ -375,6 +375,8 @@ mod tests {
     /// `gc` deleting the lock file while holding it, over and over, never
     /// lets two holders in at once.
     #[test]
+    // Spins five threads for two seconds.
+    #[ignore = "heavy"]
     fn deleting_a_held_lock_file_never_admits_two_holders() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};

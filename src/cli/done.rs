@@ -9,7 +9,8 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{self, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -32,7 +33,8 @@ pub struct Args {
     #[command(flatten)]
     pub task: common::TaskArg,
     /// Push every branch holding unpushed commits (same name on origin), then re-check
-    #[arg(long)]
+    // With --discard a push that cannot fix everything (or is rejected) would end in deleting what it could have pushed.
+    #[arg(long, conflicts_with = "discard")]
     pub push: bool,
     /// Push, then open a pull request for each repo's current branch with `gh pr create`
     #[arg(long, conflicts_with = "discard")]
@@ -40,8 +42,8 @@ pub struct Args {
     /// Delete even if work would be lost (lists what is lost first)
     #[arg(long)]
     pub discard: bool,
-    /// With --pr: print the result (including pull requests) as JSON on stdout
-    #[arg(long, requires = "pr")]
+    /// Print the result as JSON on stdout (with --pr, the pull requests)
+    #[arg(long)]
     pub json: bool,
 }
 
@@ -59,15 +61,20 @@ struct Verdict {
     to_push: Vec<String>,
     /// For a refused branch: the commands that save its commits instead.
     fix: Option<String>,
+    /// Branches this run pushed, whatever the verdict.
+    pushed: Vec<String>,
 }
 
 /// What `--pr` does for one repo, decided before anything is pushed.
 struct PrPlan {
     name: String,
     clone: PathBuf,
+    /// The current branch; empty when HEAD is detached.
     branch: String,
-    /// `owner/name` on github.com; `None` = no commits ahead of base: skip.
+    /// gh's `--repo`: `owner/name` on github.com, `host/owner/name` on a
+    /// GitHub Enterprise host; `None` = skip, for the reason in `skip`.
     repo: Option<String>,
+    skip: Option<String>,
     /// `--base`: the `.bitgit.toml` ref when it is a branch.
     base: Option<String>,
     /// `--title`: set only when `[pr] title_prefix` applies.
@@ -98,6 +105,13 @@ struct PrOutput {
     /// `gh`'s stderr (redacted) when it failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// Why no pull request was opened, when skipped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skip_reason: Option<String>,
+    /// `merged` or `closed`: a continued branch's last pull request, when
+    /// none was open and a new one was opened.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_pr_state: Option<String>,
 }
 
 /// The `--json` output.
@@ -109,7 +123,40 @@ struct Output {
     /// Why the manifest was not archived although the task was deleted.
     #[serde(skip_serializing_if = "Option::is_none")]
     archive_error: Option<String>,
+    /// The pull requests of `--pr`; empty without it.
     repos: Vec<PrOutput>,
+    /// Every repo's safety check, when done refuses or a pull request fails.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    verdicts: Vec<VerdictOutput>,
+}
+
+#[derive(Debug, Serialize)]
+struct VerdictOutput {
+    name: String,
+    safe: bool,
+    /// What would be lost (empty when safe).
+    detail: String,
+    /// The commands that save a refused branch's commits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fix: Option<String>,
+    /// Branches this run pushed.
+    pushed: Vec<String>,
+}
+
+/// The `--json` object of a run that deleted nothing.
+fn refused(task: &TaskId, prs: &[PrOutput], verdicts: &[Verdict]) -> Output {
+    let mut out = output(task, prs, None);
+    out.verdicts = verdicts
+        .iter()
+        .map(|v| VerdictOutput {
+            name: v.name.clone(),
+            safe: v.safe,
+            detail: v.detail.clone(),
+            fix: v.fix.clone(),
+            pushed: v.pushed.clone(),
+        })
+        .collect();
+    out
 }
 
 pub fn run(args: Args) -> Result<()> {
@@ -129,10 +176,13 @@ pub fn run(args: Args) -> Result<()> {
     // --pr: everything that can be known locally fails before any push.
     let plans = if args.pr {
         check_gh(task.id())?;
-        m.repos
-            .iter()
-            .map(|e| plan(e, &paths, &project, task.id(), m.git_ref.as_deref()))
-            .collect::<Result<Vec<_>>>()?
+        let hosts = GhHosts::default();
+        // A few git calls per repo: side by side; the first error in repo order wins.
+        common::parallel(&m.repos, |e| {
+            plan(e, &paths, &project, task.id(), m.git_ref.as_deref(), &hosts)
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?
     } else {
         Vec::new()
     };
@@ -156,6 +206,27 @@ pub fn run(args: Args) -> Result<()> {
     });
     let ctx = (&paths, &project, task.id());
     let mut verdicts = judge_all(&m.repos, ctx, &[]);
+    // A skipped PR while the commits sit on another branch: pushing them and
+    // deleting the task would leave them with no pull request.
+    for (p, v) in plans.iter().zip(&verdicts) {
+        let (Some(why), Some(b)) = (&p.skip, v.to_push.iter().find(|b| **b != p.branch)) else {
+            continue;
+        };
+        return Err(Error::new(
+            format!(
+                "task {}: repo {}: {b} has commits but its pull request would be skipped ({why}); nothing pushed or deleted",
+                task.id(),
+                p.name
+            ),
+            format!(
+                "git -C {} switch {}, then bitgit done {} --pr",
+                common::shell_quote(&p.clone.display().to_string()),
+                sh_branch(b),
+                task.id()
+            ),
+        )
+        .with_partial(refused(task.id(), &[], &verdicts)));
+    }
     let fixable = verdicts.iter().all(|v| v.safe || v.push_fixes);
     // No push when done will stop anyway.
     if push && fixable && foreign.is_empty() && verdicts.iter().any(|v| !v.to_push.is_empty()) {
@@ -166,6 +237,14 @@ pub fn run(args: Args) -> Result<()> {
     if !unsafe_.is_empty() || foreign_detail.is_some() {
         let mut detail: String = unsafe_.iter().map(|v| v.detail.as_str()).collect();
         detail.push_str(foreign_detail.as_deref().unwrap_or_default());
+        // Repos are pushed side by side: one refusing does not undo another's push.
+        let pushed: Vec<&Verdict> = verdicts.iter().filter(|v| !v.pushed.is_empty()).collect();
+        if !pushed.is_empty() {
+            detail.push_str("already pushed by this run:\n");
+            for v in pushed {
+                let _ = writeln!(detail, "  {}: {}", v.name, v.pushed.join(", "));
+            }
+        }
         if !args.discard {
             for v in &unsafe_ {
                 metrics::record(
@@ -223,9 +302,14 @@ pub fn run(args: Args) -> Result<()> {
                 ),
                 hint,
             )
-            .with_detail(detail));
+            .with_detail(detail)
+            .with_partial(refused(task.id(), &[], &verdicts)));
         }
-        print!("discarding:\n{detail}");
+        // stdout is for the JSON object alone.
+        match args.json {
+            true => eprint!("discarding:\n{detail}"),
+            false => print!("discarding:\n{detail}"),
+        }
     }
 
     // One gh round trip (~3 s) per repo, all at once; results in plan order.
@@ -243,7 +327,9 @@ pub fn run(args: Args) -> Result<()> {
                 format!("{}:\n  {}\n", p.name, err.replace('\n', "\n  "))
             })
             .collect();
-        print_result(&args, task.id(), &prs, None)?;
+        if !args.json {
+            print_result(&args, task.id(), &prs, None)?;
+        }
         return Err(Error::new(
             format!(
                 "task {}: could not open a pull request for {}; branches are pushed, nothing deleted",
@@ -252,7 +338,36 @@ pub fn run(args: Args) -> Result<()> {
             ),
             format!("fix the cause, then rerun bitgit done {} --pr", task.id()),
         )
-        .with_detail(detail));
+        .with_detail(detail)
+        .with_partial(refused(task.id(), &prs, &verdicts)));
+    }
+    // The gh calls took seconds: work saved meanwhile must not go unreported.
+    if prs
+        .iter()
+        .any(|p| matches!(p.pr_state, PrState::Created | PrState::Existing))
+    {
+        let again = judge_all(&m.repos, ctx, &[]);
+        let changed: Vec<&Verdict> = again.iter().filter(|v| !v.safe).collect();
+        if !changed.is_empty() {
+            let names: Vec<&str> = changed.iter().map(|v| v.name.as_str()).collect();
+            let mut detail: String = changed.iter().map(|v| v.detail.as_str()).collect();
+            detail.push_str("pull requests stay open:\n");
+            for p in &prs {
+                for url in p.pr_url.iter().chain(p.pr_urls.iter().skip(1)) {
+                    let _ = writeln!(detail, "  {}: {url}", p.name);
+                }
+            }
+            return Err(Error::new(
+                format!(
+                    "task {}: {} changed while the pull requests were opened; nothing deleted",
+                    task.id(),
+                    names.join(", ")
+                ),
+                format!("bitgit done {} --pr", task.id()),
+            )
+            .with_detail(detail)
+            .with_partial(refused(task.id(), &prs, &again)));
+        }
     }
 
     // A full disk must not stop the delete that frees it. The state only
@@ -410,6 +525,32 @@ fn foreign_entries(dir: &Path, m: &manifest::TaskManifest) -> Result<Vec<String>
     Ok(out)
 }
 
+fn output(
+    task: &TaskId,
+    prs: &[PrOutput],
+    archived: Option<&std::result::Result<PathBuf, String>>,
+) -> Output {
+    Output {
+        task: task.to_string(),
+        deleted: archived.is_some(),
+        archived: archived.and_then(|a| a.clone().ok()),
+        archive_error: archived.and_then(|a| a.clone().err()),
+        repos: prs
+            .iter()
+            .map(|p| PrOutput {
+                name: p.name.clone(),
+                pr_url: p.pr_url.clone(),
+                pr_state: p.pr_state,
+                pr_urls: p.pr_urls.clone(),
+                error: p.error.clone(),
+                skip_reason: p.skip_reason.clone(),
+                previous_pr_state: p.previous_pr_state.clone(),
+            })
+            .collect(),
+        verdicts: Vec::new(),
+    }
+}
+
 fn print_result(
     args: &Args,
     task: &TaskId,
@@ -417,22 +558,7 @@ fn print_result(
     deleted: Option<(&Path, std::result::Result<PathBuf, String>)>,
 ) -> Result<()> {
     if args.json {
-        let out = Output {
-            task: task.to_string(),
-            deleted: deleted.is_some(),
-            archived: deleted.as_ref().and_then(|(_, a)| a.clone().ok()),
-            archive_error: deleted.as_ref().and_then(|(_, a)| a.clone().err()),
-            repos: prs
-                .iter()
-                .map(|p| PrOutput {
-                    name: p.name.clone(),
-                    pr_url: p.pr_url.clone(),
-                    pr_state: p.pr_state,
-                    pr_urls: p.pr_urls.clone(),
-                    error: p.error.clone(),
-                })
-                .collect(),
-        };
+        let out = output(task, prs, deleted.as_ref().map(|(_, a)| a));
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
@@ -445,10 +571,8 @@ fn print_result(
                 PrState::Skipped => "skipped",
                 PrState::Failed => "failed",
             };
-            let url = p.pr_url.as_deref().unwrap_or(match p.pr_state {
-                PrState::Skipped => "(no commits ahead of base)",
-                _ => "-",
-            });
+            let skipped = p.skip_reason.as_ref().map(|r| format!("({r})"));
+            let url = p.pr_url.as_deref().or(skipped.as_deref()).unwrap_or("-");
             println!("  {}  {state}  {url}", p.name);
             for url in p.pr_urls.iter().skip(1) {
                 println!("  {}  {state}  {url}", p.name);
@@ -487,32 +611,27 @@ fn check_gh(task: &TaskId) -> Result<()> {
 
 /// Decides what `--pr` does for `e`: the pull request is for the clone's
 /// current branch; skip it when that branch has no commits ahead of
-/// `base_sha` (or HEAD is detached), otherwise its push URL must be on GitHub.
-/// `task_ref` is the task's `--ref` name.
+/// `base_sha` (or HEAD is detached), otherwise its push URL must be on
+/// github.com or on a host gh is logged in to. `task_ref` is the task's
+/// `--ref` name.
 fn plan(
     e: &RepoEntry,
     paths: &Paths,
     project: &ProjectManifest,
     task: &TaskId,
     task_ref: Option<&str>,
+    hosts: &GhHosts,
 ) -> Result<PrPlan> {
     let current = Git::new(&e.path)
         .args(["symbolic-ref", "--short", "-q", "HEAD"])
         .read()
         .ok();
-    // No pull request from a base branch onto itself (its unpushed commits
-    // stop done anyway: --push never pushes it).
-    let current = match current {
-        Some(b) if e.path.join(".git").is_dir() && protected(e, paths, project)?.contains(&b) => {
-            None
-        }
-        other => other,
-    };
     let mut p = PrPlan {
         name: e.name.clone(),
         clone: e.path.clone(),
         branch: current.clone().unwrap_or_default(),
         repo: None,
+        skip: None,
         // The ref the task was based on (manifests before base_ref: the
         // .bitgit.toml ref); default branch, sha: or tag: — gh's default.
         base: match e.base_ref.as_deref().map(GitRef::parse) {
@@ -526,17 +645,38 @@ fn plan(
         title: None,
         continues: e.continues.is_some(),
     };
-    let ahead = match (&e.base_sha, &current) {
-        (Some(base), Some(branch)) => Git::new(&e.path)
-            .args(["rev-list", "--count"])
-            .arg(format!("{base}..refs/heads/{branch}"))
-            .read()
-            .ok()
-            .and_then(|n| n.parse::<u64>().ok())
-            .unwrap_or(0),
-        _ => 0, // never cloned, or detached
+    const NOT_AHEAD: &str = "no commits ahead of base";
+    let skip = match (&e.base_sha, &current) {
+        (None, _) => Some(NOT_AHEAD.to_owned()), // never cloned
+        (_, None) => Some("detached HEAD".to_owned()),
+        // No pull request from a base branch onto itself (its unpushed
+        // commits stop done anyway: --push never pushes it).
+        (_, Some(b))
+            if e.path.join(".git").is_dir() && protected(e, paths, project)?.contains(b) =>
+        {
+            Some(format!("current branch is the protected {b}"))
+        }
+        (Some(base), Some(branch)) => {
+            let n = Git::new(&e.path)
+                .args(["rev-list", "--count"])
+                .arg(format!("{base}..refs/heads/{branch}"))
+                .read()
+                .map_err(|err| err.to_string())
+                .and_then(|n| n.parse::<u64>().map_err(|err| format!("{n:?}: {err}")))
+                .map_err(|err| {
+                    Error::new(
+                        format!(
+                            "repo {}: cannot count the commits of {branch} ahead of base: {err}; nothing pushed or deleted",
+                            e.name
+                        ),
+                        crate::error::DEFAULT_HINT,
+                    )
+                })?;
+            (n == 0).then(|| NOT_AHEAD.to_owned())
+        }
     };
-    if ahead == 0 {
+    if skip.is_some() {
+        p.skip = skip;
         return Ok(p);
     }
     let push_url = Git::new(&e.path)
@@ -544,11 +684,26 @@ fn plan(
         .read()
         .unwrap_or_default();
     match github_repo(&push_url) {
-        Some(repo) => p.repo = Some(repo),
+        Some((host, repo)) if host == "github.com" => p.repo = Some(repo),
+        Some((host, repo)) if hosts.logged_in(&host, &e.path) => {
+            p.repo = Some(format!("{host}/{repo}"));
+        }
+        Some((host, _)) => {
+            return Err(Error::new(
+                format!(
+                    "repo {}: push URL {:?} is on {host}, which gh is not logged in to; done --pr cannot open a pull request; nothing pushed or deleted",
+                    e.name,
+                    redact(&push_url)
+                ),
+                format!(
+                    "gh auth login --hostname {host}, then bitgit done {task} --pr (or bitgit done {task} --push and open the pull request by hand)"
+                ),
+            ));
+        }
         None => {
             return Err(Error::new(
                 format!(
-                    "repo {}: push URL {:?} is not a github.com repository; done --pr cannot open a pull request; nothing pushed or deleted",
+                    "repo {}: push URL {:?} is not a GitHub repository; done --pr cannot open a pull request; nothing pushed or deleted",
                     e.name,
                     redact(&push_url)
                 ),
@@ -582,13 +737,7 @@ fn plan(
 /// fails then too).
 fn fill_title(clone: &Path, base: &str, head: &str) -> Option<String> {
     let log = Git::new(clone)
-        .args([
-            "-c",
-            "log.ShowSignature=false",
-            "log",
-            "--format=>%s",
-            "--cherry",
-        ])
+        .args(["log", "--format=>%s", "--cherry"])
         .arg(format!("origin/{base}...{head}"))
         .read()
         .ok()?;
@@ -600,12 +749,41 @@ fn fill_title(clone: &Path, base: &str, head: &str) -> Option<String> {
     }
 }
 
-/// `owner/name` of a github.com URL (any form [`RepoId`] accepts).
-// shortcut: github.com only; GitHub Enterprise hosts would need `--repo HOST/OWNER/NAME` and a way to tell them apart.
-fn github_repo(url: &str) -> Option<String> {
+/// `(host, "owner/name")` of a URL that can be a GitHub repository (any
+/// form [`RepoId`] accepts): one host name, two plain path segments.
+fn github_repo(url: &str) -> Option<(String, String)> {
+    let plain = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with(['-', '.'])
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    };
     match RepoId::host_and_path(url).ok()? {
-        (host, path) if host == "github.com" && path.len() == 2 => Some(path.join("/")),
+        (host, path)
+            if host != "file"
+                && host.contains('.')
+                && plain(&host)
+                && path.len() == 2
+                && path.iter().all(|s| plain(s)) =>
+        {
+            Some((host, path.join("/")))
+        }
         _ => None,
+    }
+}
+
+/// Whether gh is logged in to each GitHub Enterprise host, asked once per
+/// host per run.
+#[derive(Default)]
+struct GhHosts(std::sync::Mutex<std::collections::BTreeMap<String, bool>>);
+
+impl GhHosts {
+    fn logged_in(&self, host: &str, dir: &Path) -> bool {
+        // Held while gh answers: two repos on one host ask once.
+        let mut known = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *known
+            .entry(host.to_owned())
+            .or_insert_with(|| gh(dir, &["auth", "status", "--hostname", host]).is_ok())
     }
 }
 
@@ -620,8 +798,11 @@ fn open_pr(p: &PrPlan) -> PrOutput {
         pr_state: PrState::Skipped,
         pr_urls: Vec::new(),
         error: None,
+        skip_reason: None,
+        previous_pr_state: None,
     };
     let Some(repo) = &p.repo else {
+        out.skip_reason = p.skip.clone();
         return out;
     };
     let list = [
@@ -643,7 +824,28 @@ fn open_pr(p: &PrPlan) -> PrOutput {
                 out.pr_state = PrState::Existing;
                 return out;
             }
-            Ok(_) => {} // none open: create it
+            // None open: create it, saying so if the last one is merged or closed.
+            Ok(_) => {
+                let all = [
+                    "pr",
+                    "list",
+                    "--repo",
+                    repo,
+                    "--head",
+                    &p.branch,
+                    "--state",
+                    "all",
+                    "--json",
+                    "url,state",
+                ];
+                if let Some((state, url)) = gh(&p.clone, &all).ok().and_then(|s| last_pr(&s)) {
+                    diag::warn(format!(
+                        "{}: {}'s pull request {url} is {state}; opening a new one",
+                        p.name, p.branch
+                    ));
+                    out.previous_pr_state = Some(state);
+                }
+            }
             Err(e) => {
                 out.pr_state = PrState::Failed;
                 out.error = Some(redact(&e));
@@ -694,17 +896,21 @@ fn open_pr(p: &PrPlan) -> PrOutput {
     out
 }
 
-/// Runs `gh` in `dir`; stdout on success, stderr (or why it did not start)
-/// on failure.
+/// How long one `gh` call may take: each is one or two API round trips.
+const GH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Runs `gh` in `dir`; stdout on success, stderr (or why it did not start
+/// or finish) on failure.
 fn gh(dir: &Path, args: &[&str]) -> std::result::Result<String, String> {
-    let out = Command::new("gh")
-        .args(args)
-        .current_dir(dir)
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("cannot run gh: {e}"))?;
+    let out = output_within(gh_command(dir, args), GH_TIMEOUT)
+        .map_err(|e| format!("cannot run gh: {e}"))?
+        .ok_or_else(|| {
+            format!(
+                "gh {} did not finish within {}s and was stopped; retry",
+                args[..2].join(" "),
+                GH_TIMEOUT.as_secs()
+            )
+        })?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -714,6 +920,64 @@ fn gh(dir: &Path, args: &[&str]) -> std::result::Result<String, String> {
         } else {
             stderr
         })
+    }
+}
+
+/// `cmd`'s output, or `None` when it ran longer than `limit` and was killed.
+fn output_within(mut cmd: Command, limit: Duration) -> io::Result<Option<process::Output>> {
+    use std::io::Read;
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    }
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(process::Output {
+                status,
+                stdout: stdout.join().unwrap_or_default(),
+                stderr: stderr.join().unwrap_or_default(),
+            }));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn gh_command(dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("gh");
+    // gh runs git itself: an inherited GIT_DIR would point it elsewhere.
+    crate::gitx::clear_repo_env(&mut cmd);
+    cmd.args(args)
+        .current_dir(dir)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null());
+    cmd
+}
+
+/// `branch` as a shell word for a hint: as is when that is safe (every
+/// usual name, so hints read as before), else single-quoted.
+fn sh_branch(branch: &str) -> String {
+    let plain = !branch.is_empty()
+        && branch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c));
+    match plain {
+        true => branch.to_owned(),
+        false => common::shell_quote(branch),
     }
 }
 
@@ -734,6 +998,16 @@ fn pr_urls(json: &str) -> Option<Vec<String>> {
             .filter_map(|pr| pr.get("url")?.as_str().map(str::to_owned))
             .collect(),
     )
+}
+
+/// `(state, url)` of the first (latest) pull request of `gh pr list --json
+/// url,state` output, lowercased, when it is not open.
+fn last_pr(json: &str) -> Option<(String, String)> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let pr = v.as_array()?.first()?;
+    let state = pr.get("state")?.as_str()?.to_ascii_lowercase();
+    let url = pr.get("url")?.as_str()?.to_owned();
+    (state == "merged" || state == "closed").then_some((state, url))
 }
 
 fn one_or_none(urls: &[String]) -> bool {
@@ -813,6 +1087,7 @@ fn judge(
         push_fixes: false,
         to_push: Vec::new(),
         fix: None,
+        pushed: Vec::new(),
     };
     // Only "not found" is "never created"; a clone that cannot be looked at
     // may hold work, so it is unsafe like any other check that fails.
@@ -822,20 +1097,23 @@ fn judge(
         Err(err) => {
             v.safe = false;
             v.detail = format!("{}:\n  cannot verify: {}\n", e.path.display(), err.reason);
+            v.fix = Some(err.hint);
             return v;
         }
     }
     let mut pushed = Vec::new();
-    let res = evaluate(e, push, &mut pushed, jobs);
+    let res = evaluate(e, task, push, push_timeout(paths), &mut pushed, jobs);
     if !pushed.is_empty() {
         sync_store(e, paths, &pushed);
     }
+    v.pushed = pushed;
     let res = res.and_then(|r| Ok((protected(e, paths, project)?, r)));
     let (protected, r) = match res {
         Ok(x) => x,
         Err(err) => {
             v.safe = false;
             v.detail = format!("{}:\n  cannot verify: {}\n", e.path.display(), err.reason);
+            v.fix = Some(err.hint);
             return v;
         }
     };
@@ -849,18 +1127,14 @@ fn judge(
     v.push_fixes = r.push_would_fix() && refused.is_empty();
     v.to_push = ok;
     let clone = common::shell_quote(&e.path.display().to_string());
-    for safety::Refused {
-        branch: b,
-        why,
-        fix,
-    } in &refused
-    {
+    for safety::Refused { branch, why, fix } in &refused {
+        let b = sh_branch(branch);
         let (what, cmd, then) = match fix {
             Fix::Rename => (
                 "move its commits",
                 format!(
                     "git -C {clone} branch -m {b} {}",
-                    format!("{task}-{b}").replace('/', "-")
+                    sh_branch(&format!("{task}-{branch}").replace('/', "-"))
                 ),
                 format!("bitgit done {task} --push"),
             ),
@@ -874,9 +1148,25 @@ fn judge(
                 format!("git -C {clone} push origin {b}"),
                 format!("bitgit done {task}"),
             ),
+            // A dry run asks origin's push URL (fetch is the Store) and shows why it fails.
+            Fix::CheckRemote => (
+                "check the remote",
+                format!("git -C {clone} push --dry-run origin {b}"),
+                format!("bitgit done {task} --push"),
+            ),
         };
-        let _ = writeln!(v.detail, "  --push will not push {b}: {why}; {what}: {cmd}");
+        let _ = writeln!(
+            v.detail,
+            "  --push will not push {branch}: {why}; {what}: {cmd}"
+        );
         v.fix.get_or_insert(format!("{cmd}, then {then}"));
+    }
+    if let Some(sub) = r.submodules.first() {
+        v.fix.get_or_insert(format!(
+            "commit and push the work inside {} yourself (git -C {} status), then bitgit done {task} --push",
+            sub.path.display(),
+            common::shell_quote(&sub.path.display().to_string())
+        ));
     }
     v
 }
@@ -885,21 +1175,40 @@ fn judge(
 /// into `pushed`), then checks.
 fn evaluate(
     e: &RepoEntry,
+    task: &TaskId,
     push: &[String],
+    limit: Duration,
     pushed: &mut Vec<String>,
     jobs: usize,
 ) -> Result<Report> {
     let clone = &e.path;
     for b in push {
         let step = progress::step("pushing", format!("{}: {b}", e.name));
-        safety::push(clone, b).hint(format!(
-            "git -C {} push origin {b}",
-            common::shell_quote(&clone.display().to_string())
+        safety::push(clone, b, limit).hint(format!(
+            "git -C {} push origin {}, then bitgit done {task} --push",
+            common::shell_quote(&clone.display().to_string()),
+            sh_branch(b)
         ))?;
         step.done(true);
         pushed.push(b.clone());
     }
-    Ok(safety::check_with(clone, Hashing::parallel(jobs))?)
+    safety::check_with(clone, Hashing::parallel(jobs)).map_err(|err| match err {
+        safety::SafetyError::NotOwnRepo(_) => Error::new(
+            err.to_string(),
+            format!(
+                "inspect {}, move anything worth keeping out of it, then bitgit done {task} --discard",
+                common::shell_quote(&clone.display().to_string())
+            ),
+        ),
+        err => err.into(),
+    })
+}
+
+/// `[freshness] refresh_timeout`: a push may take as long as a Store's fetch.
+fn push_timeout(paths: &Paths) -> Duration {
+    crate::config::Config::load(paths)
+        .map(|c| c.refresh_timeout)
+        .unwrap_or(crate::config::DEFAULT_REFRESH_TIMEOUT)
 }
 
 /// Lets the Store see `pushed` now, not after its TTL: a `run -b <that
@@ -911,14 +1220,11 @@ fn sync_store(e: &RepoEntry, paths: &Paths, pushed: &[String]) {
         return;
     }
     let step = progress::step("fetching origin for", &e.name);
-    let fetch_timeout = crate::config::Config::load(paths)
-        .map(|c| c.refresh_timeout)
-        .unwrap_or(crate::config::DEFAULT_REFRESH_TIMEOUT);
     let opts = RefreshOpts {
-        ttl: std::time::Duration::ZERO,
+        ttl: Duration::ZERO,
         force: true,
         lock_timeout: DEFAULT_LOCK_TIMEOUT,
-        fetch_timeout,
+        fetch_timeout: push_timeout(paths),
     };
     let res = store.refresh(&opts);
     step.done(res.is_ok());
@@ -930,6 +1236,38 @@ fn sync_store(e: &RepoEntry, paths: &Paths, pushed: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gh_drops_inherited_repo_env() {
+        let cmd = gh_command(Path::new("/c"), &["pr", "list"]);
+        let envs: Vec<_> = cmd.get_envs().collect();
+        for k in crate::gitx::REPO_ENV {
+            assert!(envs.contains(&(std::ffi::OsStr::new(k), None)), "{k} kept");
+        }
+    }
+
+    #[test]
+    fn output_within_stops_what_runs_too_long() {
+        let start = Instant::now();
+        let mut sleep = Command::new("sleep");
+        sleep.arg("30");
+        assert!(
+            output_within(sleep, Duration::from_millis(200))
+                .unwrap()
+                .is_none()
+        );
+        assert!(start.elapsed() < Duration::from_secs(10));
+        let mut echo = Command::new("sh");
+        echo.args(["-c", "echo out; echo err >&2"]);
+        let out = output_within(echo, Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            (&out.stdout[..], &out.stderr[..]),
+            (&b"out\n"[..], &b"err\n"[..])
+        );
+    }
 
     #[test]
     fn clones_deleted_in_place_stay_in_the_task_directory() {
@@ -948,29 +1286,54 @@ mod tests {
     }
 
     #[test]
-    fn github_repo_accepts_github_urls_only() {
+    fn github_repo_takes_one_host_and_owner_name() {
+        let repo = |url| github_repo(url).map(|(h, r)| format!("{h} {r}"));
         for url in [
             "https://github.com/acme/api.git",
             "https://x:tok@GitHub.com/acme/api",
             "git@github.com:acme/api.git",
             "ssh://git@github.com/acme/api.git/",
         ] {
-            assert_eq!(github_repo(url).as_deref(), Some("acme/api"), "{url}");
+            assert_eq!(repo(url).as_deref(), Some("github.com acme/api"), "{url}");
         }
         assert_eq!(
-            github_repo("https://github.com/my-org/my-api.git").as_deref(),
-            Some("my-org/my-api")
+            repo("https://github.com/my-org/my-api.git").as_deref(),
+            Some("github.com my-org/my-api")
         );
+        // Other hosts: whether gh knows them is asked later.
+        for url in [
+            "https://ghe.example.com/acme/api.git",
+            "git@ghe.example.com:acme/api.git",
+            "ssh://git@GHE.example.com/acme/api",
+        ] {
+            assert_eq!(
+                repo(url).as_deref(),
+                Some("ghe.example.com acme/api"),
+                "{url}"
+            );
+        }
         for url in [
             "",
             "/srv/git/api.git",
-            "https://gitlab.com/acme/api.git",
+            "/acme/api",
+            "file:///acme/api",
             "https://github.com/acme",
             "https://github.com/acme/api/extra",
-            "https://notgithub.com/acme/api",
+            "https://ghe.example.com:8443/acme/api",
+            "https://localhost/acme/api",
+            "https://github.com/-acme/api",
+            "https://github.com/acme/a%20b",
         ] {
-            assert_eq!(github_repo(url), None, "{url}");
+            assert_eq!(repo(url), None, "{url}");
         }
+    }
+
+    #[test]
+    fn branches_in_hints_are_quoted_only_when_needed() {
+        assert_eq!(sh_branch("agent/T-1.x_y"), "agent/T-1.x_y");
+        assert_eq!(sh_branch("x$(id)"), "'x$(id)'");
+        assert_eq!(sh_branch("a b;c'd"), r"'a b;c'\''d'");
+        assert_eq!(sh_branch(""), "''");
     }
 
     #[test]
@@ -990,5 +1353,11 @@ mod tests {
         assert_eq!(pr_urls("[]"), Some(vec![]));
         assert_eq!(pr_urls("not json"), None);
         assert_eq!(pr_urls("{}"), None);
+        assert_eq!(
+            last_pr(r#"[{"url":"u5","state":"MERGED"},{"url":"u1","state":"CLOSED"}]"#),
+            Some(("merged".to_owned(), "u5".to_owned()))
+        );
+        assert_eq!(last_pr(r#"[{"url":"u","state":"OPEN"}]"#), None);
+        assert_eq!(last_pr("[]"), None);
     }
 }

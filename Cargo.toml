@@ -1,6 +1,6 @@
 [package]
 name = "bitgit"
-version = "0.0.7"
+version = "0.0.8"
 edition = "2024"
 rust-version = "1.89"
 description = "Git workspaces for many concurrent coding agents: one bare Store per repo, copy-on-write task clones"
@@ -25,3 +25,9 @@ sha2 = "0.11.3"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 toml = "1.2.3"
+
+# No `panic = "abort"`: cleanup on errors relies on destructors (temp dirs, locks).
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

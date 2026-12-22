@@ -1,7 +1,7 @@
 //! bitgit: git workspaces for many concurrent coding agents.
 
-/// `bitgit --version`: `0.0.7 (<short sha>[-dirty] <commit date>)`, or
-/// `0.0.7 (unknown)` when built outside a git checkout (see `build.rs`).
+/// `bitgit --version`: `X.Y.Z (<short sha>[-dirty] <commit date>)`, or
+/// `X.Y.Z (unknown)` when built outside a git checkout (see `build.rs`).
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("BITGIT_COMMIT"), ")");
 
 /// Absolute path of the source directory this binary was built from.

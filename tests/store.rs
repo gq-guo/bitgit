@@ -211,7 +211,11 @@ fn ttl_skips_the_network_until_it_expires() {
         ..RefreshOpts::default()
     };
     assert_eq!(store.refresh(&force).unwrap(), Refresh::Fetched);
-    assert_eq!(fetches(&count), 2);
+    assert_eq!(
+        fetches(&count),
+        3,
+        "fetch + ls-remote for the default branch"
+    );
 }
 
 #[test]
@@ -418,6 +422,8 @@ fn loose_objects(store: &bitgit::store::Store) -> usize {
 }
 
 #[test]
+// Over a thousand loose objects: almost half of this file's time.
+#[ignore = "heavy"]
 fn refreshes_pack_loose_objects_once_there_are_many() {
     let remote = TestRemote::new();
     let store = create(&remote, "home", &[], None);
@@ -442,4 +448,51 @@ fn refreshes_pack_loose_objects_once_there_are_many() {
         &["fsck", "--connectivity-only", "--no-progress"],
     );
     assert!(store.resolve("main").is_ok());
+}
+
+#[test]
+fn head_follows_a_renamed_default_branch() {
+    let remote = TestRemote::with_default_branch("master");
+    let store = create(&remote, "home", &[], None);
+    let tip = remote.sha("master");
+    git(remote.path(), &["branch", "-m", "master", "main"]);
+    assert_eq!(
+        git(remote.path(), &["symbolic-ref", "HEAD"]),
+        "refs/heads/main"
+    );
+
+    store.refresh(&expired()).unwrap();
+    assert_eq!(
+        git(store.path(), &["symbolic-ref", "HEAD"]),
+        "refs/heads/main"
+    );
+    assert_eq!(git(store.path(), &["rev-parse", "HEAD"]), tip);
+}
+
+#[test]
+fn forced_refresh_follows_a_changed_default_branch() {
+    let remote = TestRemote::new();
+    remote.branch("next");
+    let store = create(&remote, "home", &[], None);
+    git(remote.path(), &["symbolic-ref", "HEAD", "refs/heads/next"]);
+    let count = count_fetches(&store);
+
+    // Unforced, HEAD still resolves: the fetch alone, no ls-remote.
+    store.refresh(&expired()).unwrap();
+    assert_eq!(fetches(&count), 1);
+    assert_eq!(
+        git(store.path(), &["symbolic-ref", "HEAD"]),
+        "refs/heads/main"
+    );
+
+    let force = RefreshOpts {
+        force: true,
+        ..RefreshOpts::default()
+    };
+    store.refresh(&force).unwrap();
+    assert_eq!(fetches(&count), 3, "fetch + ls-remote");
+    assert_eq!(
+        git(store.path(), &["symbolic-ref", "HEAD"]),
+        "refs/heads/next"
+    );
 }

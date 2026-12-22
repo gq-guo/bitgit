@@ -5,7 +5,7 @@ use std::process::Command;
 
 use bitgit::gitx::testutil;
 
-const SUBCOMMANDS: [&str; 8] = [
+const SUBCOMMANDS: [&str; 9] = [
     "init",
     "run",
     "done",
@@ -13,6 +13,7 @@ const SUBCOMMANDS: [&str; 8] = [
     "sync",
     "gc",
     "doctor",
+    "skill",
     "upload-pack",
 ];
 

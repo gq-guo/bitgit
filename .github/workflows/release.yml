@@ -1,16 +1,29 @@
-# Builds prebuilt packages and publishes a GitHub Release.
+# Builds prebuilt packages and publishes a GitHub Release. Run by hand on
+# the commit to release (workflow_dispatch), never by a pushed tag:
 #
-# - Push a tag vX.Y.Z (equal to Cargo.toml's version): build four targets,
-#   then create or update the Release vX.Y.Z with the packages, their
-#   checksums, SHA256SUMS and the Homebrew formula bitgit.rb.
-# - Run by hand (workflow_dispatch): the same build, kept as workflow
-#   artifacts only; nothing is published and no tag is needed.
+# - version must equal Cargo.toml's version, and neither the tag vX.Y.Z nor
+#   a release of it may exist yet.
+# - All four targets are tested, built and packaged; SHA256SUMS and the
+#   Homebrew formula bitgit.rb are made from them. With publish off (the
+#   default) that is all: the result stays as workflow artifacts.
+# - With publish on (main only, and only when the commit passed ci.yml), the
+#   last job creates the tag vX.Y.Z on this commit and the Release together:
+#   a draft first, with every asset, then published. Until then no tag exists,
+#   so bitgit's update check (git ls-remote --tags) sees nothing new.
 name: release
 
 on:
-  push:
-    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, X.Y.Z (must equal Cargo.toml)"
+        required: true
+        type: string
+      publish:
+        description: "Create the tag and the GitHub Release (off: dry run)"
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,6 +40,9 @@ env:
 jobs:
   version:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read # gh run list, for the ci.yml check
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -34,19 +50,24 @@ jobs:
         with:
           persist-credentials: false
       - id: version
-        name: Check the tag against Cargo.toml
+        name: Check the version against Cargo.toml and existing releases
         env:
-          EVENT: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          PUBLISH: ${{ inputs.publish }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [ "$EVENT" = push ]; then
-            version=$(scripts/release/version.sh "$REF_NAME")
-          else
-            version=$(scripts/release/version.sh)
+          version=$(scripts/release/version.sh "v$INPUT_VERSION")
+          # A read-only token does not see drafts; the release job checks again.
+          scripts/release/unreleased.sh "v$version"
+          if [ "$PUBLISH" = true ]; then
+            [ "$GITHUB_REF" = refs/heads/main ] || { echo "error: publish only from main, not $GITHUB_REF" >&2; exit 1; }
+            ok=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --status success --json databaseId --jq length)
+            [ "$ok" -gt 0 ] || { echo "error: no successful ci.yml run for $GITHUB_SHA" >&2; exit 1; }
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "version $version"
+          echo "version $version, publish $PUBLISH"
 
   build:
     needs: version
@@ -56,20 +77,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Every target builds on a native runner, so every one is tested.
           - target: aarch64-apple-darwin
             runner: macos-15
             macos: "11.0"
-            test: true
+            cow: "1"
           - target: x86_64-apple-darwin
             runner: macos-15-intel
             macos: "10.12"
-            test: false
+            cow: "1"
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-22.04
-            test: true
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
-            test: false
     runs-on: ${{ matrix.runner }}
     env:
       TARGET: ${{ matrix.target }}
@@ -89,13 +109,19 @@ jobs:
           rustc --version
           git --version
       - name: Test
-        if: matrix.test
+        env:
+          # macOS runners are APFS: copy-on-write tests must run, not skip.
+          BITGIT_TEST_EXPECT_COW: ${{ matrix.cow }}
         run: |
           set -euo pipefail
           # Tests pass with and without copy-on-write; log which one this is.
           tmp=${TMPDIR:-/tmp}
           df -T "$tmp" 2> /dev/null || df "$tmp"
-          cargo test --locked --no-fail-fast
+          # One test thread per core (.cargo/config.toml's local default is 2).
+          RUST_TEST_THREADS=$(getconf _NPROCESSORS_ONLN)
+          export RUST_TEST_THREADS
+          echo "RUST_TEST_THREADS=$RUST_TEST_THREADS"
+          cargo test --locked --no-fail-fast -- --include-ignored
       - name: Build
         run: |
           set -euo pipefail
@@ -111,7 +137,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Checksums and formula, also on manual runs, so they are tried before a tag.
+  # Checksums and formula, also on dry runs, so they are tried before a tag.
   assemble:
     needs: [version, build]
     runs-on: ubuntu-24.04
@@ -138,29 +164,31 @@ jobs:
           retention-days: 7
 
   release:
-    needs: assemble
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [version, assemble]
+    if: inputs.publish && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-assets
           path: dist
-      - name: Create or update the Release
+      - name: Create the tag and the Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: v${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
+          # Again, with a token that also sees drafts. Never replace assets of
+          # an existing release: the tap may already have copied its checksums.
+          scripts/release/unreleased.sh "$TAG"
           files=(dist/*.tar.gz dist/*.sha256 dist/SHA256SUMS dist/bitgit.rb)
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            # A rerun for the same tag replaces the assets.
-            gh release upload "$TAG" "${files[@]}" --clobber
-          else
-            gh release create "$TAG" "${files[@]}" --title "$TAG" --generate-notes --verify-tag
-          fi
+          # A draft creates no tag; publishing it creates the tag on this commit.
+          gh release create "$TAG" "${files[@]}" --draft --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+          gh release edit "$TAG" --draft=false
           gh release view "$TAG" --json url,assets --jq '.url, (.assets[].name)'

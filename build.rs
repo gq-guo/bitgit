@@ -3,7 +3,7 @@
 //! git checkout or git is missing. Never fails the build.
 //!
 //! A source archive has no `.git`: packagers building from one can set
-//! `BITGIT_BUILD_COMMIT` (e.g. the tag, `v0.0.7`), used as is when it is
+//! `BITGIT_BUILD_COMMIT` (e.g. the tag, `vX.Y.Z`), used as is when it is
 //! short and printable. Release builds run in a git checkout and need none.
 
 use std::path::Path;
@@ -28,7 +28,14 @@ fn main() {
     let dir = Path::new(&dir);
     // Sources that make the tree dirty; untracked files and docs outside
     // these only show once the index changes.
-    for p in ["build.rs", "Cargo.toml", "Cargo.lock", "src", "tests"] {
+    for p in [
+        "build.rs",
+        "Cargo.toml",
+        "Cargo.lock",
+        "src",
+        "tests",
+        "skills",
+    ] {
         println!("cargo:rerun-if-changed={p}");
     }
     // HEAD, the branch it points to and the index, wherever this checkout

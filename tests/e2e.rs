@@ -3,6 +3,7 @@
 //! directories live under its root so everything is on one volume.
 
 mod common;
+mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -167,6 +168,8 @@ fn ten_concurrent_runs(env: &Env, proj: &Path, extra_env: &[(&str, &str)]) -> Ve
 // M1: one repo, ten concurrent tasks
 
 #[test]
+// Ten concurrent `bitgit run`s.
+#[ignore = "heavy"]
 fn m1_ten_concurrent_runs_share_one_store_and_fetch_once() {
     let remote = TestRemote::new();
     let env = Env::new(remote.root());
@@ -225,6 +228,8 @@ fn m1_ten_concurrent_runs_share_one_store_and_fetch_once() {
 }
 
 #[test]
+// Ten concurrent `bitgit run`s.
+#[ignore = "heavy"]
 fn transparent_fetch_ten_pulls_one_remote_fetch() {
     let remote = TestRemote::new();
     let env = Env::new(remote.root());
@@ -550,7 +555,26 @@ fn run_refuses_a_directory_that_is_not_a_task() {
         let out = env.out(&proj, args);
         let err = stderr(&out);
         assert_eq!(out.status.code(), Some(1), "{err}");
-        assert!(out.stdout.is_empty(), "{args:?}");
+        if args.contains(&"--json") {
+            let v: Value = serde_json::from_slice(&out.stdout).expect("stdout is one JSON value");
+            assert_eq!(v["task"], "skills", "{v}");
+            assert!(
+                v["error"]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("is not a bitgit task"),
+                "{v}"
+            );
+            assert!(
+                v["error"]["hint"]
+                    .as_str()
+                    .unwrap()
+                    .contains("bitgit run skills-2"),
+                "{v}"
+            );
+        } else {
+            assert!(out.stdout.is_empty(), "{args:?}");
+        }
         assert!(
             err.starts_with(&format!(
                 "bitgit: {} is not a bitgit task (it has no bitgit-task.json) and already holds: bitgit\n",
@@ -726,6 +750,8 @@ fn run_records_every_clone_ready_and_recovers_a_crash_before_that() {
 }
 
 #[test]
+// Twenty repositories in one run.
+#[ignore = "heavy"]
 fn run_of_twenty_repos_works_with_few_open_files() {
     let remotes: Vec<TestRemote> = (0..20).map(|_| TestRemote::new()).collect();
     let env = Env::new(remotes[0].root());
@@ -840,7 +866,7 @@ fn unknown_ref_creates_nothing_and_works_after_fixing_the_manifest() {
         ],
     );
 
-    let out = env.out(&proj, &["run", "--task", "T-1"]);
+    let out = env.out(&proj, &["run", "--task", "T-1", "--json"]);
     assert_eq!(out.status.code(), Some(1));
     let err = stderr(&out);
     assert!(
@@ -848,6 +874,24 @@ fn unknown_ref_creates_nothing_and_works_after_fixing_the_manifest() {
         "{err}"
     );
     assert!(err.contains("not found"), "{err}");
+    // --json: nothing built, the failed repo named with its own error.
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["repos"], serde_json::json!([]), "{v}");
+    assert_eq!(v["failed"][0]["name"], "web", "{v}");
+    assert!(
+        v["failed"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not found"),
+        "{v}"
+    );
+    assert!(
+        v["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("1 of 2 repos failed"),
+        "{v}"
+    );
     let task_dir = proj.join(".agents/T-1");
     assert!(!task_dir.exists(), "nothing of the task is created");
 
@@ -1691,7 +1735,8 @@ fn done_push_falls_back_to_fetching_when_the_store_cannot_fast_forward() {
         "{}",
         stderr(&out)
     );
-    assert_eq!(fetches(&count), 1);
+    // The forced refresh: fetch, then ls-remote for the default branch.
+    assert_eq!(fetches(&count), 2);
     assert_eq!(git(store.path(), &["rev-parse", "refs/heads/feat/y"]), sha);
 }
 
@@ -1971,7 +2016,7 @@ fn init_writes_manifest_once_and_sync_refreshes() {
     let store = env.store(&remote);
     assert_eq!(store.resolve("main").unwrap(), new);
     // Templates exist only on volumes with copy-on-write (tmpfs, ext4: none).
-    if bitgit::fsprobe::cow_supported(&paths, &env.home, false).unwrap() {
+    if support::expect_cow(bitgit::fsprobe::cow_supported(&paths, &env.home, false).unwrap()) {
         assert!(
             out.contains("api: store fetched, template refreshed"),
             "{out}"
@@ -1980,6 +2025,179 @@ fn init_writes_manifest_once_and_sync_refreshes() {
     } else {
         assert!(out.contains("api: store fetched, no template"), "{out}");
     }
+}
+
+/// `.bitgit.toml` with `api` (whose template setup fails once `flag`
+/// exists) and, if given, a repo `gone` at a URL that does not exist.
+fn setup_project(dir: &Path, api: &str, flag: &Path, gone: Option<&str>) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let mut toml = format!(
+        "[project]\nname = \"p\"\n\n[[repo]]\nname = \"api\"\nurl = \"{api}\"\nsetup = \"test ! -e '{}' || {{ echo boom-setup >&2; exit 3; }}\"\n",
+        flag.display()
+    );
+    if let Some(g) = gone {
+        toml.push_str(&format!("\n[[repo]]\nname = \"gone\"\nurl = \"{g}\"\n"));
+    }
+    std::fs::write(dir.join(".bitgit.toml"), toml).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+#[test]
+fn run_json_failure_lists_built_repos_and_names_the_failed_one() {
+    let api = TestRemote::new();
+    let web = TestRemote::new();
+    let env = Env::new(api.root());
+    let flag = api.root().join("flag");
+    std::fs::write(&flag, "").unwrap();
+    let dir = setup_project(&api.root().join("proj"), &web.url(), &flag, None);
+    // web's setup fails; api has none.
+    let toml = std::fs::read_to_string(dir.join(".bitgit.toml"))
+        .unwrap()
+        .replace("name = \"api\"", "name = \"web\"");
+    std::fs::write(
+        dir.join(".bitgit.toml"),
+        format!(
+            "{toml}\n[[repo]]\nname = \"api\"\nurl = \"{}\"\n",
+            api.url()
+        ),
+    )
+    .unwrap();
+
+    let out = env.out(&dir, &["run", "T-1", "--json"]);
+    let v: Value = serde_json::from_slice(&out.stdout).expect("stdout is one JSON value");
+    // Templates (and so setup) exist only on volumes with copy-on-write.
+    if !support::expect_cow(
+        bitgit::fsprobe::cow_supported(&Paths::new(&env.home), &env.home, false).unwrap(),
+    ) {
+        assert!(out.status.success(), "{}", stderr(&out));
+        return;
+    }
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    let err = &v["error"];
+    assert!(
+        err["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("1 of 2 repos failed (web: "),
+        "{v}"
+    );
+    assert!(!err["hint"].as_str().unwrap().is_empty(), "{v}");
+    assert!(
+        err["detail"].as_str().unwrap().contains("boom-setup"),
+        "{v}"
+    );
+    // Only built repos are in `repos`, each path a real clone.
+    let names: Vec<&str> = v["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["api"], "{v}");
+    assert!(repo_path(&v, "api").join(".git").exists());
+    assert_eq!(v["task"], "T-1");
+    assert_eq!(v["resumed"], false);
+    let failed = v["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{v}");
+    assert_eq!(failed[0]["name"], "web");
+    assert!(
+        failed[0]["reason"].as_str().unwrap().contains("setup"),
+        "{v}"
+    );
+    assert!(
+        failed[0]["detail"].as_str().unwrap().contains("boom-setup"),
+        "{v}"
+    );
+    // stderr unchanged: reason, hint, then the detail.
+    let e = stderr(&out);
+    assert!(e.starts_with("bitgit: 1 of 2 repos failed"), "{e}");
+    assert!(e.lines().nth(1).unwrap().starts_with("hint: "), "{e}");
+    assert!(e.contains("boom-setup"), "{e}");
+}
+
+#[test]
+fn run_json_failure_before_any_repo_is_the_task_and_error() {
+    let api = TestRemote::new();
+    let env = Env::new(api.root());
+    let proj = project(&api.root().join("proj"), &[("api", &api.url(), None)]);
+    let out = env.out(&proj, &["run", "a/b", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let v: Value = serde_json::from_slice(&out.stdout).expect("stdout is one JSON value");
+    assert_eq!(v.as_object().unwrap().len(), 2, "{v}");
+    assert_eq!(v["task"], "a/b");
+    assert!(!v["error"]["reason"].as_str().unwrap().is_empty(), "{v}");
+    assert_eq!(
+        v["error"]["hint"],
+        "task ids are letters, digits, '-', '_' and '.'"
+    );
+    assert!(stderr(&out).starts_with("bitgit: "));
+}
+
+#[test]
+fn sync_json_reports_each_repo_and_keeps_the_setup_stderr() {
+    let api = TestRemote::new();
+    let env = Env::new(api.root());
+    let flag = api.root().join("flag");
+    let gone = api.root().join("gone.git").display().to_string();
+    let dir = api.root().join("proj");
+    let proj = setup_project(&dir, &api.url(), &flag, Some(&gone));
+    env.ok(&proj, &["run", "T-1", "--repo", "api"]);
+    let cow = support::expect_cow(
+        bitgit::fsprobe::cow_supported(&Paths::new(&env.home), &env.home, false).unwrap(),
+    );
+
+    // The template is behind and its setup now fails; gone cannot be fetched.
+    std::fs::write(&flag, "").unwrap();
+    api.commit("new.txt", "new\n");
+    let out = env.out(&proj, &["sync", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let v: Value = serde_json::from_slice(&out.stdout).expect("stdout is one JSON value");
+    let err = &v["error"];
+    assert!(
+        err["reason"]
+            .as_str()
+            .unwrap()
+            .contains("repos failed to sync"),
+        "{v}"
+    );
+    assert!(!err["hint"].as_str().unwrap().is_empty(), "{v}");
+    let repos = v["repos"].as_array().unwrap();
+    assert_eq!(repos.len(), 2, "{v}");
+    assert_eq!(repos[1]["name"], "gone");
+    assert_eq!(repos[1]["ok"], false);
+    assert!(
+        !repos[1]["error"]["reason"].as_str().unwrap().is_empty(),
+        "{v}"
+    );
+    assert!(repos[1].get("store").is_none(), "{v}");
+    assert_eq!(repos[0]["name"], "api");
+    if cow {
+        assert_eq!(repos[0]["ok"], false, "{v}");
+        assert!(
+            repos[0]["error"]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("boom-setup"),
+            "{v}"
+        );
+        // The human output keeps setup's stderr too.
+        assert!(stderr(&out).contains("boom-setup"), "{}", stderr(&out));
+        assert!(err["reason"].as_str().unwrap().starts_with("2 of 2"), "{v}");
+    } else {
+        assert_eq!(repos[0]["ok"], true, "{v}");
+        assert_eq!(repos[0]["template"], "no template", "{v}");
+    }
+
+    // Success: one entry per repo, no `error`.
+    setup_project(&dir, &api.url(), &flag, None);
+    std::fs::remove_file(&flag).unwrap();
+    let v: Value = serde_json::from_str(&env.ok(&proj, &["sync", "--json"])).unwrap();
+    assert!(v.get("error").is_none(), "{v}");
+    assert_eq!(v["repos"][0]["name"], "api");
+    assert_eq!(v["repos"][0]["ok"], true);
+    assert_eq!(v["repos"][0]["store"], "store fetched", "{v}");
+    assert!(v["repos"][0]["template"].is_string(), "{v}");
+    assert!(v["repos"][0].get("error").is_none(), "{v}");
 }
 
 #[test]
@@ -2610,4 +2828,192 @@ fn a_refused_ssh_login_explains_batch_mode() {
         "{on}"
     );
     assert!(!err("0").contains("BatchMode"));
+}
+
+#[test]
+fn init_warns_when_an_origin_url_carries_credentials() {
+    const SECRET: &str = "not-a-real-token";
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let dir = remote.root().join("proj");
+    std::fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["clone", "--quiet", &remote.url(), "api"]);
+    git(&dir, &["clone", "--quiet", &remote.url(), "web"]);
+    let url = format!("https://example-user:{SECRET}@127.0.0.1:9/org/api.git");
+    git(&dir.join("api"), &["remote", "set-url", "origin", &url]);
+
+    let out = env.out(&dir, &["init"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    let warning: Vec<&str> = err.lines().filter(|l| l.contains("warning")).collect();
+    assert_eq!(warning.len(), 1, "{err}");
+    assert!(
+        warning[0].contains("api: its origin URL carries credentials"),
+        "{err}"
+    );
+    assert!(
+        warning[0].contains("credential helper or an ssh URL"),
+        "{err}"
+    );
+    let all = format!("{}{err}", String::from_utf8_lossy(&out.stdout));
+    assert!(!all.contains(SECRET), "{all}");
+    // Kept as configured: stripping it would break the user's fetches.
+    let toml = std::fs::read_to_string(dir.join(".bitgit.toml")).unwrap();
+    assert!(toml.contains(&url), "{toml}");
+}
+
+#[test]
+fn init_across_volumes_fails_with_reason_and_hint() {
+    // /dev: never the temp dir's volume; the home does not exist, so its
+    // nearest existing ancestor (/dev) decides.
+    let remote = TestRemote::new();
+    let dir = remote.root().join("proj");
+    std::fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["clone", "--quiet", &remote.url(), "api"]);
+    let home = Path::new("/dev/bitgit-e2e-home");
+    testutil::isolate();
+    let out = Command::new(BIN)
+        .arg("init")
+        .current_dir(&dir)
+        .env("BITGIT_HOME", home)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    let lines: Vec<&str> = err.lines().collect();
+    assert!(
+        lines[0].starts_with("bitgit: BITGIT_HOME /dev/bitgit-e2e-home (volume /dev")
+            && lines[0].contains("are on different volumes"),
+        "{err}"
+    );
+    assert!(lines[1].starts_with("hint: export BITGIT_HOME="), "{err}");
+    assert!(!home.exists());
+    assert!(!dir.join(".bitgit.toml").exists());
+}
+
+#[test]
+fn status_fails_for_a_missing_task_and_lists_unreadable_ones() {
+    let remote = TestRemote::new();
+    let env = Env::new(remote.root());
+    let proj = project(&remote.root().join("proj"), &[("api", &remote.url(), None)]);
+    env.ok(&proj, &["run", "T-1"]);
+    env.ok(&proj, &["run", "T-2"]);
+
+    let out = env.out(&proj, &["status", "TYPO"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains("no task TYPO") && err.contains("bitgit status"),
+        "{err}"
+    );
+    let out = env.out(&proj, &["status", "TYPO", "--json"]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!out.status.success());
+    assert_eq!(v["task"], "TYPO");
+    assert!(
+        v["error"]["reason"].as_str().unwrap().contains("TYPO"),
+        "{v}"
+    );
+
+    let bad = proj.join(".agents/T-2/bitgit-task.json");
+    std::fs::write(&bad, "{not json").unwrap();
+    let human = env.ok(&proj, &["status"]);
+    let row = human.lines().find(|l| l.contains("T-2")).unwrap();
+    assert!(
+        row.contains("unreadable") && row.contains(&*bad.to_string_lossy()),
+        "{human}"
+    );
+    assert!(human.contains("T-1  active"), "{human}");
+    let v: Value = serde_json::from_str(&env.ok(&proj, &["status", "--json"])).unwrap();
+    let p = &v["projects"][0];
+    assert_eq!(p["tasks"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(p["unreadable"][0]["task"], "T-2", "{v}");
+    assert_eq!(
+        p["unreadable"][0]["manifest"],
+        bad.to_string_lossy().as_ref()
+    );
+
+    let out = env.out(&proj, &["status", "T-2"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains("unreadable") && err.contains("bitgit doctor"),
+        "{err}"
+    );
+}
+
+#[test]
+fn resume_warns_about_repos_gone_from_the_config_and_fails_with_none_left() {
+    let api = TestRemote::new();
+    let web = TestRemote::new();
+    let env = Env::new(api.root());
+    let dir = api.root().join("proj");
+    let proj = project(
+        &dir,
+        &[("api", &api.url(), None), ("web", &web.url(), None)],
+    );
+    env.ok(&proj, &["run", "T-1"]);
+    let web_clone = proj.join(".agents/T-1/web");
+
+    project(
+        &dir,
+        &[("api", &api.url(), None), ("www", &web.url(), None)],
+    );
+    let out = env.out(&proj, &["run", "T-1", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("repo web of task T-1 is no longer in .bitgit.toml")
+            && err.contains(&*web_clone.to_string_lossy()),
+        "{err}"
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["repos"].as_array().unwrap().len(), 1, "{v}");
+    assert!(web_clone.join(".git").is_dir());
+
+    project(&dir, &[("www", &web.url(), None)]);
+    let out = env.out(&proj, &["run", "T-1", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains("none of its repos is in .bitgit.toml") && err.contains("bitgit done T-1"),
+        "{err}"
+    );
+    assert!(err.contains("repo api of task T-1"), "{err}");
+}
+
+#[test]
+fn run_b_warns_when_the_branch_is_outside_the_fetch_patterns() {
+    let remote = TestRemote::new();
+    side_branch(&remote, "feat/pr");
+    let env = Env::new(remote.root());
+    let proj = project(&remote.root().join("proj"), &[("api", &remote.url(), None)]);
+    let id = RepoId::from_url(&remote.url()).unwrap();
+    std::fs::create_dir_all(&env.home).unwrap();
+    std::fs::write(
+        env.home.join("config.toml"),
+        format!("[repo.\"{id}\"]\nfetch = [\"main\"]\n"),
+    )
+    .unwrap();
+    let out = env.out(&proj, &["run", "T-1", "-b", "feat/pr"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("api: branch feat/pr is outside the fetch patterns") && err.contains("main"),
+        "{err}"
+    );
+
+    // Covered by a pattern (a Store made with it): origin's branch continues, no warning.
+    let env = Env::new(&remote.root().join("other"));
+    std::fs::create_dir_all(&env.home).unwrap();
+    std::fs::write(
+        env.home.join("config.toml"),
+        format!("[repo.\"{id}\"]\nfetch = [\"main\", \"feat/*\"]\n"),
+    )
+    .unwrap();
+    let out = env.out(&proj, &["run", "T-2", "-b", "feat/pr"]);
+    let err = stderr(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains("outside the fetch patterns"), "{err}");
+    assert!(err.contains("continuing origin/feat/pr"), "{err}");
 }

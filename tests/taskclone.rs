@@ -2,11 +2,14 @@
 //!
 //! The Store is built by hand (the `store` module is not used).
 
+mod support;
+
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use bitgit::fsprobe;
-use bitgit::gitx::testutil::{TestRemote, git};
+use bitgit::gitx::testutil::{Snapshot, TestDir, TestRemote, git};
 use bitgit::paths::Paths;
 use bitgit::repoid::RepoId;
 use bitgit::taskclone::{self, CloneMode};
@@ -25,14 +28,50 @@ struct Fx {
 impl Fx {
     /// Remote with `.gitignore` (ignores the setup output), `a/` and `b/`;
     /// a hand-built Store; template location under a fresh `BITGIT_HOME`.
+    /// A copy of one built with git.
     fn new() -> Fx {
+        static BUILT: OnceLock<(Snapshot, PathBuf)> = OnceLock::new();
+        let (snapshot, store) = BUILT.get_or_init(|| {
+            let fx = Fx::build();
+            let root = fx.remote.root();
+            let store = fx.tpl.store.strip_prefix(root).unwrap().to_owned();
+            (Snapshot::of(root), store)
+        });
+        let dir = TestDir::new();
+        snapshot.write_to(dir.path());
+        let remote = TestRemote::from_dir(dir);
+        let fx = Fx::at(remote);
+        // The Store's name comes from the remote's path, which differs.
+        std::fs::rename(fx.remote.root().join(store), &fx.tpl.store).unwrap();
+        fx
+    }
+
+    fn at(remote: TestRemote) -> Fx {
+        let paths = Paths::new(remote.root().join("home"));
+        let id = RepoId::from_url(&remote.url()).unwrap();
+        let tpl = Template::new(&paths, &id, None);
+        let cfg = CloneConfig {
+            push_url: "git@github.com:org/api.git".into(),
+            upload_pack: None,
+            sparse: vec![],
+            setup: Some(SETUP.into()),
+        };
+        Fx {
+            remote,
+            paths,
+            tpl,
+            cfg,
+        }
+    }
+
+    /// Built with git.
+    fn build() -> Fx {
         let remote = TestRemote::new();
         remote.commit(".gitignore", "node_modules/\n");
         remote.commit("a/x.txt", "x\n");
         remote.commit("b/y.txt", "y\n");
-        let paths = Paths::new(remote.root().join("home"));
-        let id = RepoId::from_url(&remote.url()).unwrap();
-        let tpl = Template::new(&paths, &id, None);
+        let fx = Fx::at(remote);
+        let (remote, tpl) = (&fx.remote, &fx.tpl);
         let store = tpl.store.to_str().unwrap();
         git(remote.root(), &["init", "--quiet", "--bare", store]);
         let s = &tpl.store;
@@ -57,18 +96,7 @@ impl Fx {
         git(s, &["config", "gc.auto", "0"]);
         git(s, &["fetch", "--quiet", "--prune", "origin"]);
         git(s, &["symbolic-ref", "HEAD", "refs/heads/main"]);
-        let cfg = CloneConfig {
-            push_url: "git@github.com:org/api.git".into(),
-            upload_pack: None,
-            sparse: vec![],
-            setup: Some(SETUP.into()),
-        };
-        Fx {
-            remote,
-            paths,
-            tpl,
-            cfg,
-        }
+        fx
     }
 
     /// `bitgit`'s own Store fetch, done by hand.
@@ -82,7 +110,7 @@ impl Fx {
 
     fn cow(&self) -> bool {
         std::fs::create_dir_all(self.paths.home()).unwrap();
-        fsprobe::cow_supported(&self.paths, self.paths.home(), false).unwrap()
+        support::expect_cow(fsprobe::cow_supported(&self.paths, self.paths.home(), false).unwrap())
     }
 }
 
@@ -453,7 +481,7 @@ fn unknown_base_fails_without_leftovers() {
 }
 
 #[test]
-fn remove_and_clean_residue() {
+fn remove_deletes_without_leftovers() {
     let fx = Fx::new();
     let base = fx.remote.sha("main");
     let dest = fx.task("api");
@@ -483,24 +511,6 @@ fn remove_and_clean_residue() {
     };
     assert!(names(task_dir).is_empty(), "{:?}", names(task_dir));
     taskclone::remove(&dest, locks).unwrap(); // idempotent
-
-    std::fs::create_dir_all(task_dir.join("web.tmp/x")).unwrap();
-    std::fs::create_dir_all(task_dir.join(".trash-abc123/y")).unwrap();
-    std::fs::create_dir_all(task_dir.join("keep")).unwrap();
-    std::fs::write(task_dir.join("notes.tmp"), "file, not dir").unwrap();
-    let removed = taskclone::clean_residue(task_dir).unwrap();
-    assert_eq!(
-        removed,
-        vec![task_dir.join(".trash-abc123"), task_dir.join("web.tmp")]
-    );
-    let mut left = names(task_dir);
-    left.sort();
-    assert_eq!(left, ["keep", "notes.tmp"]);
-    assert!(
-        taskclone::clean_residue(&task_dir.join("missing"))
-            .unwrap()
-            .is_empty()
-    );
 }
 
 #[test]
@@ -523,18 +533,6 @@ fn remove_handles_read_only_directories() {
         .unwrap()
         .collect();
     assert!(left.is_empty(), "leftover trash: {left:?}");
-
-    // clean_residue copes with the same tree left behind in a .trash-* dir.
-    let trash = dir.path().join("task/.trash-x/ro");
-    std::fs::create_dir_all(&trash).unwrap();
-    std::fs::write(trash.join("f"), "x").unwrap();
-    std::fs::set_permissions(&trash, std::fs::Permissions::from_mode(0o555)).unwrap();
-    assert_eq!(
-        taskclone::clean_residue(&dir.path().join("task"))
-            .unwrap()
-            .len(),
-        1
-    );
 }
 
 #[test]
@@ -686,4 +684,87 @@ fn a_path_that_cannot_be_looked_at_is_an_error_not_missing() {
     mode(0o755);
     assert!(dest.join("a/x.txt").exists());
     assert!(!web.exists() && !taskclone::tmp_path(&web).exists());
+}
+
+#[test]
+fn force_pushed_default_branch_leaves_nothing_behind_in_a_fresh_clone() {
+    let fx = Fx::new();
+    if !fx.cow() {
+        eprintln!("skipping: volume does not support copy-on-write");
+        return;
+    }
+    fx.tpl.ensure(&fx.cfg, DAY).unwrap();
+    let old = git(&fx.tpl.dir, &["rev-parse", "HEAD"]);
+    // Rewrite main to a commit that does not contain the template's.
+    let w = fx.remote.work();
+    git(w, &["reset", "--quiet", "--hard", "main~2"]);
+    std::fs::write(w.join("c.txt"), "c\n").unwrap();
+    git(w, &["add", "-A"]);
+    git(w, &["commit", "--quiet", "-m", "rewritten"]);
+    git(w, &["push", "--quiet", "--force", "origin", "HEAD:main"]);
+    fx.update_store();
+    let new = fx.remote.sha("main");
+    let dest = fx.task("api");
+    taskclone::create(&fx.tpl, &fx.cfg, &dest, "agent/T-1", &new, false, false).unwrap();
+    assert!(
+        bitgit::gitx::Git::new(&dest)
+            .args(["merge-base", "--is-ancestor", &old, &new])
+            .run()
+            .is_err()
+    );
+    let report = bitgit::safety::check(&dest).unwrap();
+    assert!(report.safe, "{report:?}");
+
+    // A commit the agent really left on a detached HEAD is still reported.
+    git(&dest, &["checkout", "--quiet", "--detach"]);
+    std::fs::write(dest.join("lost.txt"), "lost\n").unwrap();
+    git(&dest, &["add", "-A"]);
+    git(&dest, &["commit", "--quiet", "-m", "lost"]);
+    let lost = git(&dest, &["rev-parse", "HEAD"]);
+    git(&dest, &["checkout", "--quiet", "agent/T-1"]);
+    let report = bitgit::safety::check(&dest).unwrap();
+    assert!(!report.safe);
+    assert!(
+        report
+            .unpushed
+            .iter()
+            .any(|u| u.commits.iter().any(|c| c.sha == lost)),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn setup_editing_a_tracked_file_breaks_no_refresh_and_no_clone() {
+    let fx = Fx::new();
+    let lock = fx.remote.commit("package-lock.json", "v1\n");
+    fx.update_store();
+    // Like `npm install` rewriting the lockfile, plus its untracked output.
+    let cfg = CloneConfig {
+        setup: Some(format!("{SETUP} && echo setup >> package-lock.json")),
+        ..fx.cfg.clone()
+    };
+    fx.tpl.ensure(&cfg, DAY).unwrap();
+    let new = fx.remote.commit("package-lock.json", "v2\n");
+    fx.update_store();
+    assert_eq!(fx.tpl.refresh(&cfg).unwrap(), Ensured::Refreshed);
+    assert_eq!(git(&fx.tpl.dir, &["rev-parse", "HEAD"]), new);
+    assert_eq!(
+        std::fs::read_to_string(fx.tpl.dir.join("package-lock.json")).unwrap(),
+        "v2\nsetup\n"
+    );
+    if !fx.cow() {
+        eprintln!("skipping clones: volume does not support copy-on-write");
+        return;
+    }
+    // A base with another lockfile, and the template's own commit.
+    for (name, base) in [("old", &lock), ("same", &new)] {
+        let dest = fx.task(name);
+        let mode =
+            taskclone::create(&fx.tpl, &cfg, &dest, "agent/T-1", base, false, false).unwrap();
+        assert_eq!(mode, CloneMode::Cow);
+        assert_eq!(git(&dest, &["rev-parse", "HEAD"]), *base);
+        let report = bitgit::safety::check(&dest).unwrap();
+        assert!(report.safe, "{name}: {report:?}");
+        assert!(dest.join("node_modules/runs").is_file(), "{name}");
+    }
 }
