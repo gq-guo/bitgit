@@ -312,14 +312,26 @@ fn read_tree(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, Option<Vec<u8>>)>)
             out.push((rel, None));
             read_tree(root, &path, out);
         } else {
-            assert_eq!(
-                meta.permissions().mode() & 0o111,
-                0,
+            assert!(
+                meta.permissions().mode() & 0o111 == 0 || is_git_template_file(&rel),
                 "executable in snapshot: {rel:?}"
             );
             out.push((rel, Some(std::fs::read(&path).expect("read file"))));
         }
     }
+}
+
+/// Whether `rel` is a file `git init` copies, mode included, from its template
+/// directory, which some machines (GitHub's Ubuntu image) make executable.
+fn is_git_template_file(rel: &Path) -> bool {
+    ["description", "info/exclude"].iter().any(|file| {
+        rel.ends_with(file)
+            && rel
+                .ancestors()
+                .nth(Path::new(file).components().count())
+                .and_then(Path::file_name)
+                .is_some_and(|dir| dir.as_encoded_bytes().ends_with(b".git"))
+    })
 }
 
 impl Default for TestRemote {
@@ -366,6 +378,39 @@ mod tests {
         b.commit("x.txt", "x\n");
         assert_ne!(a.sha("main"), b.sha("main"));
         assert_eq!(git(a.work(), &["rev-parse", "HEAD"]), a.sha("main"));
+    }
+
+    fn make_executable(path: &Path) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn snapshot_accepts_executable_git_template_files() {
+        let remote = TestRemote::new();
+        for git_dir in [remote.work().join(".git"), remote.path().to_owned()] {
+            for file in ["description", "info/exclude"] {
+                // Written here: a machine's git may have no templates.
+                std::fs::create_dir_all(git_dir.join("info")).unwrap();
+                std::fs::write(git_dir.join(file), "# template\n").unwrap();
+                make_executable(&git_dir.join(file));
+            }
+        }
+        let dir = TestDir::new();
+        Snapshot::of(remote.root()).write_to(dir.path());
+        let copy = TestRemote::from_dir(dir);
+        assert_eq!(git(copy.work(), &["status", "--porcelain"]), "");
+        let sha = copy.commit("x.txt", "x\n");
+        assert_eq!(copy.sha("main"), sha);
+    }
+
+    #[test]
+    #[should_panic(expected = "executable in snapshot")]
+    fn snapshot_refuses_an_executable_work_tree_file() {
+        let remote = TestRemote::new();
+        // The name of a template file, but not in a git directory.
+        remote.commit("description", "x\n");
+        make_executable(&remote.work().join("description"));
+        Snapshot::of(remote.root());
     }
 
     #[test]
